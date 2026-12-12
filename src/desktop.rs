@@ -322,6 +322,19 @@ impl Default for State {
 }
 
 impl State {
+    /// Start a new attachment of the same server in place of this one. A
+    /// window create still queued was never sent; it waits for the new
+    /// attachment instead of being dropped without a word.
+    fn restart(&mut self, connection: Connection) {
+        let create = self.create_window.take();
+        self.cancel();
+        self.create_window = create;
+        self.access = connection.access;
+        self.connection = Some(connection.clone());
+        self.phase = Phase::Connecting;
+        self.pending = Some(connection);
+    }
+
     fn cancel(&mut self) {
         self.epoch = self
             .epoch
@@ -574,11 +587,7 @@ impl Client {
                 requested.access = session::Access::Interactive;
             }
         }
-        state.cancel();
-        state.access = requested.access;
-        state.connection = Some(requested.clone());
-        state.phase = Phase::Connecting;
-        state.pending = Some(requested);
+        state.restart(requested);
         drop(state);
         self.shared.1.notify_one();
         (self.wake)();
@@ -610,11 +619,7 @@ impl Client {
         {
             return Ok(());
         }
-        state.cancel();
-        state.access = merged.access;
-        state.connection = Some(merged.clone());
-        state.phase = Phase::Connecting;
-        state.pending = Some(merged);
+        state.restart(merged);
         drop(state);
         self.shared.1.notify_one();
         (self.wake)();
@@ -795,10 +800,18 @@ impl Client {
         Ok(())
     }
 
+    /// Ask the server's attachment for a new window. While an attachment is
+    /// starting (a policy upgrade restarts it) the request waits for its
+    /// snapshot, and a failed attempt drops it with an error; the worker
+    /// still refuses a name another client took. It never waits out a
+    /// reconnect backoff, which could run it long after the click.
     pub(crate) fn create_window(&self, name: core::SessionName) -> anyhow::Result<()> {
         let mut state = self.lock();
         anyhow::ensure!(
-            matches!(state.phase, Phase::Watching | Phase::Resynchronizing),
+            matches!(
+                state.phase,
+                Phase::Connecting | Phase::Watching | Phase::Resynchronizing
+            ),
             "connect before creating another session"
         );
         anyhow::ensure!(
@@ -809,13 +822,12 @@ impl Client {
             state.create_window.is_none(),
             "a session is already being created"
         );
-        match state.view.as_ref() {
-            None => anyhow::bail!("connect before creating another session"),
-            Some(view) => anyhow::ensure!(
+        if let Some(view) = state.view.as_ref() {
+            anyhow::ensure!(
                 !view.name_in_use(name.as_str(), None),
                 "a logical session named '{}' already exists",
                 name.as_str()
-            ),
+            );
         }
         state.create_window = Some(name);
         if let Some(ref wake) = state.io_wake {
@@ -1330,6 +1342,12 @@ fn report_failure(
     state.discard_actions();
     state.option_edits.clear();
     state.io_wake = None;
+    // A create still queued was never sent; say it did not happen.
+    let dropped = state
+        .create_window
+        .take()
+        .map(|name| format!(" Session '{}' was not created.", name.as_str()))
+        .unwrap_or_default();
     let scheduled = retry.map(|(attempt, delay)| {
         let resume_at = time::Instant::now() + delay;
         state.phase = Phase::Reconnecting;
@@ -1353,12 +1371,12 @@ fn report_failure(
         };
     }
     state.failure = Some(failure);
-    state.error = Some(
-        format!("{} {detail}", failure.summary())
-            .chars()
-            .take(2048)
-            .collect(),
-    );
+    let mut error: String = format!("{} {detail}", failure.summary())
+        .chars()
+        .take(2048)
+        .collect();
+    error.push_str(&dropped);
+    state.error = Some(error);
     drop(state);
     wake();
     scheduled
@@ -2692,6 +2710,89 @@ mod tests {
         assert!(pop_synchronous_action(&mut state).is_none());
         assert_eq!(state.actions.len(), 1);
         assert_eq!(state.action_bytes, 4);
+    }
+
+    fn connection(history: usize) -> Connection {
+        Connection {
+            options: ssh::Options {
+                host: "127.0.0.1".into(),
+                port: 9,
+                user: "tester".into(),
+                known_hosts: path::PathBuf::from("known_hosts"),
+                authentication: ssh::Authentication::agent(),
+                host_key_alias: None,
+                strict_host_key_checking: ssh::StrictHostKeyChecking::Yes,
+                timeout: time::Duration::from_secs(1),
+                jumps: Vec::new(),
+            },
+            session: core::SessionName::new("starcom").unwrap(),
+            window: core::SessionName::new("work").unwrap(),
+            socket: None,
+            history,
+            access: session::Access::Interactive,
+            reconnect: true,
+        }
+    }
+
+    #[test]
+    fn a_queued_create_waits_for_a_restarted_attachment() {
+        let mut state = editable();
+        state.phase = Phase::Connecting;
+        state.connection = Some(connection(100));
+        state.create_window = Some(core::SessionName::new("build").unwrap());
+        let epoch = state.epoch;
+        // A tab with more History upgrades the attachment.
+        state.restart(connection(1000));
+        assert!(state.epoch > epoch);
+        assert_eq!(state.phase, Phase::Connecting);
+        assert_eq!(
+            state.create_window.as_ref().map(core::SessionName::as_str),
+            Some("build")
+        );
+        // Leaving the server is not a restart: the create goes.
+        state.cancel();
+        assert!(state.create_window.is_none());
+    }
+
+    #[test]
+    fn a_failed_attempt_drops_a_queued_create_and_says_so() {
+        let client = Client::new(sync::Arc::new(|| {})).unwrap();
+        {
+            let mut state = client.lock();
+            state.phase = Phase::Connecting;
+            state.access = session::Access::Interactive;
+        }
+        client
+            .create_window(core::SessionName::new("build").unwrap())
+            .unwrap();
+        let epoch = client.lock().epoch;
+        let retry = report_failure(
+            &client.shared,
+            &client.wake,
+            epoch,
+            reconnect::Failure::Transport,
+            "connection refused",
+            Some((1, time::Duration::from_secs(60))),
+        );
+        assert!(retry.is_some());
+        let state = client.lock();
+        assert_eq!(state.phase, Phase::Reconnecting);
+        assert!(state.create_window.is_none(), "not run after the backoff");
+        assert!(
+            state
+                .error
+                .as_deref()
+                .is_some_and(|error| error.ends_with("Session 'build' was not created.")),
+            "{:?}",
+            state.error
+        );
+        drop(state);
+        assert!(
+            client
+                .create_window(core::SessionName::new("build").unwrap())
+                .is_err(),
+            "nothing queues behind a reconnect backoff"
+        );
     }
 
     #[test]
