@@ -97,6 +97,8 @@
   snapshot also exceeded the 128-command queue and failed at 32 itself.
 - A failed save of the tab list (a full disk, say) is retried on the next
   change and at exit. It used to stop saving until restart.
+- Ctrl-Insert copies, matching Shift-Insert's paste. On Windows it used to
+  send Ctrl-C to the program, interrupting it.
 - Connecting from **+** to a server whose tabs are reconnecting or red joins
   that server's one attachment (restarting it if stopped) instead of opening
   a second one. Creating a session on a server whose attachment must be

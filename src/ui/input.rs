@@ -31,6 +31,17 @@ pub(crate) fn terminal_control_key(
     let winit::event::WindowEvent::KeyboardInput { event, .. } = event else {
         return None;
     };
+    // On Windows egui-winit makes Ctrl-Insert a Copy event, which a focused
+    // terminal would send as Ctrl-C. Keep it a key; `translate` copies.
+    if event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Insert) {
+        return Some(egui::Event::Key {
+            key: egui::Key::Insert,
+            physical_key: None,
+            pressed: event.state == winit::event::ElementState::Pressed,
+            repeat: event.repeat,
+            modifiers,
+        });
+    }
     let winit::keyboard::Key::Character(text) = &event.logical_key else {
         return None;
     };
@@ -91,6 +102,10 @@ pub fn translate(
             }
             if key == egui::Key::Insert && modifiers.shift && !modifiers.ctrl && !modifiers.alt {
                 return Ok(Some(Event::RequestPaste));
+            }
+            // The other half of the Shift-Insert convention.
+            if key == egui::Key::Insert && modifiers.ctrl && !modifiers.shift && !modifiers.alt {
+                return Ok(Some(Event::Copy));
             }
             if modifiers.ctrl
                 && let Some(byte) = control_byte(key)
@@ -185,6 +200,30 @@ mod tests {
                 _ => panic!("not bytes"),
             })
             .collect()
+    }
+
+    #[test]
+    fn control_insert_copies_and_shift_insert_pastes() {
+        let key = |modifiers| egui::Event::Key {
+            key: egui::Key::Insert,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        assert!(matches!(
+            translate(&key(egui::Modifiers::CTRL), egui::Modifiers::CTRL).unwrap(),
+            Some(Event::Copy)
+        ));
+        assert!(matches!(
+            translate(&key(egui::Modifiers::SHIFT), egui::Modifiers::SHIFT).unwrap(),
+            Some(Event::RequestPaste)
+        ));
+        // Plain Insert still reaches the program.
+        assert!(matches!(
+            translate(&key(egui::Modifiers::NONE), egui::Modifiers::NONE).unwrap(),
+            Some(Event::Input(_))
+        ));
     }
 
     #[test]
