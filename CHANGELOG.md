@@ -97,6 +97,9 @@
   snapshot also exceeded the 128-command queue and failed at 32 itself.
 - A failed save of the tab list (a full disk, say) is retried on the next
   change and at exit. It used to stop saving until restart.
+- Choosing another host on **+** stops the previous host's lookup before it
+  runs anything there or opens its second connection. It used to finish in
+  the background, including on a host still connecting after you moved on.
 - A pane holding a selection no longer copies the selected text every frame
   to learn that a selection exists (0.4 ms per frame for a 130 KB selection
   in a release build), and the link under the pointer is looked up only when

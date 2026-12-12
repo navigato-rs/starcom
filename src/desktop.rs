@@ -1206,7 +1206,15 @@ fn worker_loop(shared: Shared, wake: Wake) {
 fn run_query(shared: Shared, wake: Wake, epoch: u64, query: Query) {
     let outcome = match query {
         Query::ListSessions(ref connection) => {
-            sessions::list(&connection.options, connection.socket.as_deref())
+            // Picking another host bumps the epoch; stop asking this one.
+            let current = || {
+                shared
+                    .0
+                    .lock()
+                    .unwrap_or_else(sync::PoisonError::into_inner)
+                    .accepts(epoch)
+            };
+            sessions::list(&connection.options, connection.socket.as_deref(), &current)
                 .map(Discovery::Sessions)
         }
         Query::MigrateSession(ref connection, ref source) => {
