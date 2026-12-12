@@ -97,6 +97,9 @@
   snapshot also exceeded the 128-command queue and failed at 32 itself.
 - A failed save of the tab list (a full disk, say) is retried on the next
   change and at exit. It used to stop saving until restart.
+- On Wayland, copying files in a file manager no longer shows the drop
+  overlay, and a clipboard change during a drag no longer replaces the
+  dragged files. Clipboard offers were taken for drags.
 - File uploads keep 16 writes in flight instead of waiting for each 32 KiB
   write's reply. With 50 ms added each way in front of a loopback sshd, a
   1.2 MB upload through a jump host took 4.3 s instead of 11.5 s. An upload
