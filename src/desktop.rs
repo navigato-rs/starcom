@@ -226,6 +226,10 @@ pub(crate) struct State {
     pending: Option<Connection>,
     stopping: bool,
     pub generation: u64,
+    /// Which tmux server and session the published view came from (see
+    /// [`inspect::Identity::token`]). Window and pane ids are only meaningful
+    /// within it.
+    pub instance: Option<String>,
     /// Effective host-workspace policy for the current/pending attachment.
     connection: Option<Connection>,
     pub phase: Phase,
@@ -285,6 +289,7 @@ impl Default for State {
             pending: None,
             stopping: false,
             generation: 0,
+            instance: None,
             connection: None,
             phase: Phase::Idle,
             view: None,
@@ -1249,6 +1254,18 @@ fn closed_by_failure(
         && ended_last_pane(state.view.as_ref(), failure)
 }
 
+/// A fresh attachment continues the previous view (scroll positions,
+/// activity counters, windows closed meanwhile) only on the same tmux server
+/// and session. A restarted server reuses window and pane ids, so carrying
+/// them over would apply the old closures and offsets to unrelated ones.
+fn continue_view(state: &State, view: &mut snapshot::View, instance: &str) {
+    if let Some(ref previous) = state.view
+        && state.instance.as_deref() == Some(instance)
+    {
+        view.preserve_history_offsets(previous);
+    }
+}
+
 fn ended_last_pane(view: Option<&snapshot::View>, failure: reconnect::Failure) -> bool {
     view.is_some_and(|view| {
         (view.window_closed() && view.windows().len() == 1)
@@ -1540,10 +1557,9 @@ fn watch(
         if !state.accepts(epoch) {
             return Ok(Outcome::Cancelled);
         }
-        if let Some(ref previous) = state.view {
-            view.preserve_history_offsets(previous);
-        }
+        continue_view(&state, &mut view, &identity.token());
         state.view = Some(view);
+        state.instance = Some(identity.token());
         state.access = connection.access;
         state.io_wake = Some(inspector.waker());
         state.generation += 1;
@@ -2437,6 +2453,40 @@ mod tests {
             state.view.as_ref(),
             reconnect::Failure::Transport
         ));
+    }
+
+    #[test]
+    fn only_the_same_tmux_instance_continues_the_previous_view() {
+        let view = || {
+            let pane = snapshot::Pane::restore(
+                snapshot::State::parse("%1|@2|12|3|0|0|0|0|0|0|2000|||0|2|1|0|0|0|1|0|0|0|0|0|1|")
+                    .unwrap(),
+                &[String::new(), String::new(), String::new()],
+                &[],
+                &[],
+                0,
+            )
+            .unwrap();
+            snapshot::View::new(tmuxctl::SessionId(0), vec![pane]).unwrap()
+        };
+        let mut state = State::interactive_demo().unwrap();
+        let mut previous = view();
+        previous.apply(tmuxctl::Notification::WindowClose(tmuxctl::WindowId(2)));
+        state.view = Some(previous);
+        state.instance = Some("100-0-1".to_owned());
+
+        let mut restarted = view();
+        continue_view(&state, &mut restarted, "200-0-5");
+        assert!(
+            restarted.take_closed_windows().is_empty(),
+            "the new server's @2 is another window"
+        );
+        let mut same = view();
+        continue_view(&state, &mut same, "100-0-1");
+        assert_eq!(
+            same.take_closed_windows(),
+            collections::BTreeSet::from([tmuxctl::WindowId(2)])
+        );
     }
 
     #[test]
