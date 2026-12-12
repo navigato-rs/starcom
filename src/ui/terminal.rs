@@ -509,14 +509,11 @@ impl PaneUi {
                     }
                     // Snapshot the selection before this frame mutates it: the
                     // forward-vs-copy split and the drag-release copy both key
-                    // off whether a drag actually produced text.
-                    let selected = pane.terminal.selected_text();
+                    // off whether a drag actually produced text. The range
+                    // exists exactly when the text would, without building it.
+                    let has_selection = pane.terminal.selection_range().is_some();
                     let origin_point = origin_pos.map(point_at);
                     let pointer_point = pointer_pos.map(point_at);
-                    let link_at_origin = origin_point
-                        .map(|(point, _)| point)
-                        .and_then(|point| pane.terminal.link_destination(point))
-                        .is_some();
                     let click = if response.triple_clicked() {
                         Some(gesture::Click::Triple)
                     } else if response.double_clicked() {
@@ -537,15 +534,23 @@ impl PaneUi {
                     } else {
                         None
                     };
+                    let primary_pressed = response.is_pointer_button_down_on()
+                        && ui.input(|input| input.pointer.primary_pressed());
+                    // Finding a link reads the row and its wrapped neighbours;
+                    // only a gesture's first frame asks.
+                    let link_at_origin = gesture::first_frame(primary_pressed, click, drag)
+                        && origin_point
+                            .map(|(point, _)| point)
+                            .and_then(|point| pane.terminal.link_destination(point))
+                            .is_some();
                     let outcome = pointer.update(gesture::Signals {
                         unmodified,
-                        primary_pressed: response.is_pointer_button_down_on()
-                            && ui.input(|input| input.pointer.primary_pressed()),
+                        primary_pressed,
                         primary_down: ui.input(|input| input.pointer.primary_down()),
                         click,
                         drag,
                         link_at_origin,
-                        has_selection: selected.is_some(),
+                        has_selection,
                         mouse_app: !frozen && mouse,
                     });
                     // Send a paired press+release to the application at a cell.
@@ -612,7 +617,8 @@ impl PaneUi {
                         }
                         gesture::Outcome::DragExtend => extend_drag = true,
                         gesture::Outcome::DragEnd { forward_to_app } => {
-                            if let Some(text) = selected {
+                            // Nothing above changed the selection this frame.
+                            if let Some(text) = pane.terminal.selected_text() {
                                 copy(ui.ctx(), text, notice, notice_until, "Copied!");
                                 pane.terminal.clear_selection();
                             }

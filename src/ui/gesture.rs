@@ -102,14 +102,17 @@ pub struct Pointer {
     link: bool,
 }
 
+/// The first frame of a gesture: the button just went down, or egui has
+/// already collapsed a very fast press+release into a click/drag. Only then
+/// does [`Signals::link_at_origin`] matter.
+pub fn first_frame(primary_pressed: bool, click: Option<Click>, drag: Option<DragPhase>) -> bool {
+    primary_pressed || click == Some(Click::Single) || drag == Some(DragPhase::Start)
+}
+
 impl Pointer {
     /// Fold one frame of input into the gesture and return the action to run.
     pub fn update(&mut self, signals: Signals) -> Outcome {
-        // The first frame of a gesture: the button just went down, or egui has
-        // already collapsed a very fast press+release into a click/drag.
-        let first_frame = signals.primary_pressed
-            || signals.click == Some(Click::Single)
-            || signals.drag == Some(DragPhase::Start);
+        let first_frame = first_frame(signals.primary_pressed, signals.click, signals.drag);
 
         // A gesture that starts on a link is a link copy, full stop. Latch it
         // so the release frame and any intervening drag frames do nothing else.

@@ -97,6 +97,10 @@
   snapshot also exceeded the 128-command queue and failed at 32 itself.
 - A failed save of the tab list (a full disk, say) is retried on the next
   change and at exit. It used to stop saving until restart.
+- A pane holding a selection no longer copies the selected text every frame
+  to learn that a selection exists (0.4 ms per frame for a 130 KB selection
+  in a release build), and the link under the pointer is looked up only when
+  a click or drag starts, not on every pane every frame.
 - Errors use a lighter red that is easier to read on the dark panels, and
   the error line in the sidebar footer is no longer in the smallest font.
   The pane's A and M letters are grey when off instead of an alarming red,
