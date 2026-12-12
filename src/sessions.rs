@@ -134,8 +134,8 @@ pub fn create(
     if existing.is_empty() {
         wire.push_str(&format!(
             " new-session -d -s {} -n {} -x {} -y {}",
-            command::shell_quote(MANAGED_SESSION)?,
-            command::shell_quote(window.as_str())?,
+            command::name_quote(MANAGED_SESSION)?,
+            command::name_quote(window.as_str())?,
             size.columns(),
             size.rows()
         ));
@@ -143,7 +143,7 @@ pub fn create(
         wire.push_str(&format!(
             " new-window -d -t {} -n {}",
             command::shell_quote(&format!("={MANAGED_SESSION}"))?,
-            command::shell_quote(window.as_str())?,
+            command::name_quote(window.as_str())?,
         ));
     }
     run(options, &wire).map(|_| ())
@@ -184,7 +184,7 @@ pub fn migrate(
         commands.push(format!(
             "rename-session -t {} {}",
             command::shell_quote(&source.id.to_string())?,
-            command::shell_quote(MANAGED_SESSION)?
+            command::name_quote(MANAGED_SESSION)?
         ));
         run(options, &command_list(socket, &commands)?)?;
     } else {
@@ -341,7 +341,7 @@ fn rename_window(window: tmuxctl::WindowId, name: &core::SessionName) -> anyhow:
     Ok(format!(
         "rename-window -t {} {}",
         command::shell_quote(&window.to_string())?,
-        command::shell_quote(name.as_str())?
+        command::name_quote(name.as_str())?
     ))
 }
 

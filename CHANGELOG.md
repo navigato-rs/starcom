@@ -116,6 +116,9 @@
   with that error instead of connecting without their ProxyJump, alias, and
   policy. They stay in the saved workspace. Reconnect re-reads the config
   and connects only once it loads.
+- A `#` in a session name stays literal. tmux expands formats in window and
+  session names, so `fix #Hotfix` became the host name and `#(…)` ran a
+  command on the server.
 
 ## v0.3.1
 
