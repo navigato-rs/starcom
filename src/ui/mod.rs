@@ -2646,10 +2646,12 @@ impl DesktopUi {
             self.notice_until = None;
             return;
         };
+        // Without a selection, what the pane shows: scrolled-back history
+        // when the user is reading it, not the live screen behind it.
         let text = pane
             .terminal
             .selected_text()
-            .unwrap_or_else(|| pane.terminal.screen_lines().join("\n"));
+            .unwrap_or_else(|| pane.terminal.visible_lines().join("\n"));
         terminal::copy(
             ctx,
             text,
