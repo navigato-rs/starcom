@@ -90,6 +90,8 @@
 - Keys typed just before clicking another pane reach the pane they were
   typed into. When the click and the keys landed in one frame, all of them
   went to the clicked pane.
+- A narrow pane shows the controls that fit, maximize first, instead of
+  laying the rest over its neighbour, where they also took its clicks.
 
 ## v0.3.1
 

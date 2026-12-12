@@ -791,9 +791,19 @@ impl PaneUi {
                         + neighbors.count();
                     // Pin the first-frame size: egui Area otherwise starts at
                     // Spacing::default_area_size (600px).
-                    let bar_width = (8.0 + buttons as f32 * 24.0)
+                    let bar_width = (8.0 + buttons as f32 * CHROME_BUTTON)
                         .max(104.0)
                         .min((rect.width() - 8.0).max(24.0));
+                    // Buttons that do not fit are left out rather than laid
+                    // past the bar into the neighbouring pane.
+                    let room = ((bar_width - 6.0) / CHROME_BUTTON).floor() as usize;
+                    let shown = chrome_buttons(
+                        can_kill,
+                        can_move_to_session,
+                        neighbors,
+                        zoomed,
+                        room,
+                    );
                     let bar_size = egui::vec2(bar_width, 44.0);
                     // Above the terminal, below dialogs (Foreground).
                     egui::Area::new(id.with("chrome"))
@@ -808,6 +818,9 @@ impl PaneUi {
                             // inherit the surrounding pane's full available height.
                             ui.set_min_size(bar_size);
                             ui.set_max_size(bar_size);
+                            // The status row can still be wider than a very
+                            // narrow pane; never paint or click outside it.
+                            ui.set_clip_rect(ui.clip_rect().intersect(rect));
                             egui::Frame::NONE
                                 .fill(egui::Color32::from_rgba_unmultiplied(16, 18, 22, 220))
                                 .corner_radius(5.0)
@@ -819,15 +832,7 @@ impl PaneUi {
                                         row_size,
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            chrome_icons(
-                                                ui,
-                                                &mut events,
-                                                id,
-                                                can_kill,
-                                                can_move_to_session,
-                                                neighbors,
-                                                zoomed,
-                                            );
+                                            chrome_icons(ui, &mut events, id, shown);
                                         },
                                     );
                                     ui.allocate_ui_with_layout(
@@ -909,61 +914,118 @@ enum ChromeIcon {
     Close,
 }
 
-fn chrome_icons(
-    ui: &mut egui::Ui,
-    events: &mut Vec<input::Action>,
-    focus: egui::Id,
+/// Width of one control: a 22-point button and the 2-point gap after it.
+const CHROME_BUTTON: f32 = 24.0;
+
+/// One pane control, and whether the pane keeps keyboard focus after it.
+struct ChromeButton {
+    icon: ChromeIcon,
+    tip: &'static str,
+    action: input::Action,
+    keep_focus: bool,
+}
+
+/// The controls that fit in `room` buttons, in display order (right to
+/// left). Zoom goes last of all: a zoomed narrow pane has the width to show
+/// the rest.
+fn chrome_buttons(
     can_kill: bool,
     can_move_to_session: bool,
     neighbors: layout::Neighbors,
     zoomed: bool,
-) {
-    let keep_focus = |ui: &egui::Ui| {
-        ui.ctx().memory_mut(|memory| memory.request_focus(focus));
+    room: usize,
+) -> Vec<ChromeButton> {
+    let button = |icon, tip, action, keep_focus| ChromeButton {
+        icon,
+        tip,
+        action,
+        keep_focus,
     };
-    if can_kill && chrome_button(ui, ChromeIcon::Close, "Close this pane") {
-        events.push(input::Action::KillPane);
+    // (rank, button): a lower rank is kept first.
+    let mut all = Vec::new();
+    if can_kill {
+        all.push((
+            1,
+            button(
+                ChromeIcon::Close,
+                "Close this pane",
+                input::Action::KillPane,
+                false,
+            ),
+        ));
     }
-    if can_move_to_session
-        && chrome_button(
-            ui,
-            ChromeIcon::NewSession,
-            "Move this pane to a new session tab",
-        )
-    {
-        events.push(input::Action::MoveToNewSession);
+    if can_move_to_session {
+        all.push((
+            4,
+            button(
+                ChromeIcon::NewSession,
+                "Move this pane to a new session tab",
+                input::Action::MoveToNewSession,
+                false,
+            ),
+        ));
     }
     if can_kill {
-        let (zoom_icon, zoom_tip) = if zoomed {
+        let (icon, tip) = if zoomed {
             (ChromeIcon::Restore, "Restore pane layout")
         } else {
             (ChromeIcon::Zoom, "Maximize this pane")
         };
-        if chrome_button(ui, zoom_icon, zoom_tip) {
-            events.push(input::Action::ZoomPane);
-            keep_focus(ui);
-        }
+        all.push((0, button(icon, tip, input::Action::ZoomPane, true)));
     }
-    for (icon, tip, other) in [
-        (ChromeIcon::MoveDown, "Move down", neighbors.down),
-        (ChromeIcon::MoveUp, "Move up", neighbors.up),
-        (ChromeIcon::MoveRight, "Move right", neighbors.right),
-        (ChromeIcon::MoveLeft, "Move left", neighbors.left),
+    for (rank, icon, tip, other) in [
+        (8, ChromeIcon::MoveDown, "Move down", neighbors.down),
+        (7, ChromeIcon::MoveUp, "Move up", neighbors.up),
+        (6, ChromeIcon::MoveRight, "Move right", neighbors.right),
+        (5, ChromeIcon::MoveLeft, "Move left", neighbors.left),
     ] {
-        if let Some(other) = other
-            && chrome_button(ui, icon, tip)
-        {
-            events.push(input::Action::SwapPane(other));
-            keep_focus(ui);
+        if let Some(other) = other {
+            all.push((
+                rank,
+                button(icon, tip, input::Action::SwapPane(other), true),
+            ));
         }
     }
-    if chrome_button(ui, ChromeIcon::SplitBelow, "Split below") {
-        events.push(input::Action::Split(input::Axis::Rows));
-        keep_focus(ui);
-    }
-    if chrome_button(ui, ChromeIcon::SplitRight, "Split right") {
-        events.push(input::Action::Split(input::Axis::Columns));
-        keep_focus(ui);
+    all.push((
+        3,
+        button(
+            ChromeIcon::SplitBelow,
+            "Split below",
+            input::Action::Split(input::Axis::Rows),
+            true,
+        ),
+    ));
+    all.push((
+        2,
+        button(
+            ChromeIcon::SplitRight,
+            "Split right",
+            input::Action::Split(input::Axis::Columns),
+            true,
+        ),
+    ));
+    let mut ranks: Vec<u8> = all.iter().map(|&(rank, _)| rank).collect();
+    ranks.sort_unstable();
+    let cutoff = ranks.get(room).copied();
+    all.into_iter()
+        .filter(|&(rank, _)| cutoff.is_none_or(|cutoff| rank < cutoff))
+        .map(|(_, button)| button)
+        .collect()
+}
+
+fn chrome_icons(
+    ui: &mut egui::Ui,
+    events: &mut Vec<input::Action>,
+    focus: egui::Id,
+    buttons: Vec<ChromeButton>,
+) {
+    for button in buttons {
+        if chrome_button(ui, button.icon, button.tip) {
+            events.push(button.action);
+            if button.keep_focus {
+                ui.ctx().memory_mut(|memory| memory.request_focus(focus));
+            }
+        }
     }
 }
 
@@ -1243,6 +1305,44 @@ mod tests {
         assert_eq!(wheel_ticks(&mut remainder, -20.0), -1);
         assert_eq!(remainder, 0.0);
         assert_eq!(wheel_ticks(&mut remainder, 80.0), 4);
+    }
+
+    #[test]
+    fn a_narrow_pane_keeps_the_controls_that_fit() {
+        let neighbors = layout::Neighbors {
+            left: Some(tmuxctl::PaneId(1)),
+            right: Some(tmuxctl::PaneId(2)),
+            up: None,
+            down: Some(tmuxctl::PaneId(3)),
+        };
+        let tips = |room| -> Vec<&str> {
+            chrome_buttons(true, true, neighbors, false, room)
+                .iter()
+                .map(|button| button.tip)
+                .collect()
+        };
+        assert_eq!(tips(0), Vec::<&str>::new());
+        assert_eq!(tips(1), ["Maximize this pane"]);
+        assert_eq!(
+            tips(3),
+            ["Close this pane", "Maximize this pane", "Split right"]
+        );
+        assert_eq!(tips(8).len(), 8, "everything fits");
+        assert_eq!(tips(100), tips(8));
+        assert_eq!(
+            tips(8),
+            [
+                "Close this pane",
+                "Move this pane to a new session tab",
+                "Maximize this pane",
+                "Move down",
+                "Move right",
+                "Move left",
+                "Split below",
+                "Split right",
+            ],
+            "display order is unchanged"
+        );
     }
 
     #[test]
