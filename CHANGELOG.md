@@ -65,6 +65,9 @@
   with that error instead of connecting without their ProxyJump, alias, and
   policy. They stay in the saved workspace. Reconnect re-reads the config
   and connects only once it loads.
+- Clicking a pane divider without dragging no longer resizes tmux by a
+  column. A divider converts its place to cells from the split's own cell
+  count, so pane padding, the gap, and an open Notes editor do not shift it.
 - Enter in the new-session field creates that window, the same as clicking
   **Create**.
 - Creating a session refuses a name that already exists on that server. Each

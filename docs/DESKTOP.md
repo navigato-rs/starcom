@@ -434,7 +434,10 @@ ordinary client would use, so other attached clients see them.
 
 ## Pane dividers
 
-Dragging a divider previews the split locally. On release, an interactive
+Dragging a divider previews the split locally; a press that moves less than
+half a cell is not a drag. On release, the divider's place as a fraction of
+the split's cells (not its pixels, which include pane padding and the gap)
+becomes the new size, and only a change is sent: an interactive
 connection sends `resize-pane` to tmux — the same shared layout change a normal
 tmux client would make — waits for the pane to redraw, then reconstructs from
 the server's geometry. Cells stay at the real font size; they are not scaled.
