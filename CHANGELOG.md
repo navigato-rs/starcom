@@ -75,6 +75,8 @@
 - A high-resolution wheel scrolls a full-screen program smoothly. Fractional
   line steps were rounded one at a time, so quarter lines never scrolled and
   half lines scrolled a whole line.
+- Copying a pane with nothing selected copies the rows on display. Scrolled
+  back into history, it used to copy the live screen instead.
 
 ## v0.3.1
 
