@@ -255,6 +255,7 @@ surface as literal text. Ctrl+Backspace is sent as `C-h` for the same reason
 Local clipboard shortcuts are:
 
 - Ctrl-Shift-C / Ctrl-Shift-V on Linux and Windows;
+- Ctrl-Insert / Shift-Insert on every platform;
 - Cmd-C / Cmd-V on macOS;
 - finishing a drag, double-click, or triple-click selection, which copies
   immediately, clears the highlight, and shows **Copied!** in the bottom overlay
