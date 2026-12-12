@@ -87,6 +87,9 @@
   when it closes, and pane controls and status messages no longer draw over
   it or take clicks through it. A reconnect while it was open refocused the
   terminal, so Escape closing the dialog also reached the remote program.
+- Keys typed just before clicking another pane reach the pane they were
+  typed into. When the click and the keys landed in one frame, all of them
+  went to the clicked pane.
 
 ## v0.3.1
 
