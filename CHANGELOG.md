@@ -139,6 +139,9 @@
 - A session name that ends in `;` keeps it. On the tmux command line that
   Create and migration use, `build;` became `build`, and with a start
   directory after it the command failed.
+- Clicking a pane divider without dragging no longer resizes tmux by a
+  column. A divider converts its place to cells from the split's own cell
+  count, so pane padding, the gap, and an open Notes editor do not shift it.
 
 ## v0.3.1
 
