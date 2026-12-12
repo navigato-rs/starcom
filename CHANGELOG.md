@@ -97,6 +97,9 @@
   snapshot also exceeded the 128-command queue and failed at 32 itself.
 - A failed save of the tab list (a full disk, say) is retried on the next
   change and at exit. It used to stop saving until restart.
+- Output arriving during a long drag-selection is no longer cut off after
+  1 MiB, which left the pane wrong until its next refresh. Past that, the
+  drag sees live output.
 - Copying a pane with nothing selected copies the rows on display. Scrolled
   back into history, it used to copy the live screen instead.
 - A high-resolution wheel scrolls a full-screen program smoothly. Fractional

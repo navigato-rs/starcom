@@ -81,9 +81,15 @@ impl Terminal {
     /// update is still buffered (no ESU yet, timeout not elapsed).
     pub fn feed(&mut self, bytes: &[u8]) -> bool {
         if let Some(held) = self.held_output.as_mut() {
-            let room = MAX_HELD_OUTPUT.saturating_sub(held.len());
-            held.extend_from_slice(&bytes[..bytes.len().min(room)]);
-            return false;
+            if held.len() + bytes.len() <= MAX_HELD_OUTPUT {
+                held.extend_from_slice(bytes);
+                return false;
+            }
+            // More than a drag may freeze. Dropping the excess would leave
+            // the model wrong until the next resync; the rest of this drag
+            // sees live output instead.
+            let held = self.held_output.take().unwrap_or_default();
+            self.parser.advance(&mut self.model, &held);
         }
         // OpenTUI/Grok use DECSET 2026. VTE buffers those bytes until ESU or
         // the 150ms timeout; Alacritty's PTY loop calls stop_sync, we must too.
@@ -826,6 +832,19 @@ mod tests {
         terminal.scroll_history(4);
         assert_eq!(terminal.visible_lines(), ["line 5", "line 6", "line 7"]);
         assert_eq!(terminal.screen_lines(), ["line 9", "line 10", ""]);
+    }
+
+    #[test]
+    fn a_long_drag_never_drops_output() {
+        let mut terminal = Terminal::new(core::Size::new(20, 3).unwrap(), 0);
+        terminal.hold_output(true);
+        let chunk = "x".repeat(19) + "\r\n";
+        for _ in 0..(MAX_HELD_OUTPUT / chunk.len() + 10) {
+            terminal.feed(chunk.as_bytes());
+        }
+        terminal.feed(b"END");
+        terminal.hold_output(false);
+        assert_eq!(terminal.screen_lines()[2], "END");
     }
 
     #[test]
