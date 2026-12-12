@@ -9,7 +9,9 @@ use std::collections;
 use crate::{core, terminal};
 use anyhow::Context;
 
-pub const MAX_PANES: usize = 32;
+/// Every pane of the server's managed session, across all its logical
+/// sessions, is captured in one atomic command list.
+pub const MAX_PANES: usize = 128;
 pub const MAX_HISTORY_LINES: usize = 1000;
 /// One user-visible logical session is one tmux window. Keep a hostile split
 /// tree from consuming an unbounded amount without charging unrelated windows

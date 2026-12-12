@@ -223,7 +223,9 @@ pub(crate) fn restore(
     let panes = inspector.panes()?;
     anyhow::ensure!(
         panes.len() <= snapshot::MAX_PANES,
-        "too many panes for live snapshot"
+        "the managed tmux session has {} panes across its windows; Starcom shows at most {}",
+        panes.len(),
+        snapshot::MAX_PANES
     );
     verify_snapshot_environment(inspector, session, &panes)?;
     let ids: Vec<_> = panes.iter().map(|pane| pane.id).collect();
@@ -480,8 +482,11 @@ mod tests {
             .map(|id| tmuxctl::PaneId(id.try_into().unwrap()))
             .collect();
         let commands = snapshot_commands(&maximum, snapshot::MAX_HISTORY_LINES);
-        assert!(commands.len() <= 256);
-        assert!(commands.join(" ; ").len() < 64 * 1024);
+        // The whole list is one transaction: it must fit every bound on the
+        // way, or the snapshot fails below its advertised pane count.
+        assert_eq!(commands.len(), inspect::MAX_BATCH);
+        assert!(commands.len() <= crate::control::Limits::default().pending_commands);
+        assert!(commands.join(" ; ").len() < 512 * 1024);
     }
 
     #[test]

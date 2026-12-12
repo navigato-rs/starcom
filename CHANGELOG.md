@@ -84,6 +84,10 @@
   tmux's "no server running" to stderr. Only stderr since the last completed
   command now explains a failure, and a long session no longer fails once
   64 KiB of stderr has accumulated.
+- A server shows up to 128 panes across all its logical sessions, up from
+  32. Each snapshot covers the whole managed tmux session, so the old limit
+  failed every tab on a host with, say, eight four-pane sessions; a 32-pane
+  snapshot also exceeded the 128-command queue and failed at 32 itself.
 - Enter in the new-session field creates that window, the same as clicking
   **Create**.
 - Creating a session refuses a name that already exists on that server. Each

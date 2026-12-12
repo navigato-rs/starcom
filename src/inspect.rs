@@ -9,9 +9,13 @@ use std::{collections, io, time};
 use crate::{command, control, core, input, session, snapshot, ssh};
 use anyhow::Context;
 
-const MAX_PANES: usize = 128;
+const MAX_PANES: usize = snapshot::MAX_PANES;
 const MAX_STDERR: usize = 64 * 1024;
-const MAX_TRANSFER: usize = 8 * 1024 * 1024;
+/// A full snapshot of [`MAX_PANES`] panes is one transaction: four commands
+/// per pane plus four. tmuxctl's pending-command limit must admit it too.
+pub(crate) const MAX_BATCH: usize = 4 * MAX_PANES + 4;
+/// About 256 KiB of captured history per pane in a full snapshot.
+const MAX_TRANSFER: usize = 32 * 1024 * 1024;
 pub const MAX_HISTORY_LINES: usize = 1000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -199,7 +203,7 @@ impl Inspector {
                 total = total
                     .checked_add(row.len())
                     .context("capture size overflow")?;
-                anyhow::ensure!(total <= MAX_TRANSFER, "session capture exceeds 8 MiB");
+                anyhow::ensure!(total <= MAX_TRANSFER, "session capture exceeds 32 MiB");
             }
             captures.push(Capture {
                 pane: pane.clone(),
@@ -669,7 +673,7 @@ impl Inspector {
 
     fn request_batch_inner(&mut self, commands: &[String]) -> anyhow::Result<Batch> {
         anyhow::ensure!(
-            !commands.is_empty() && commands.len() <= 256,
+            !commands.is_empty() && commands.len() <= MAX_BATCH,
             "invalid command count"
         );
         let mut wire = String::new();
@@ -717,7 +721,10 @@ impl Inspector {
         reply_count: usize,
         timeout: time::Duration,
     ) -> anyhow::Result<Batch> {
-        anyhow::ensure!(reply_count > 0 && reply_count <= 256, "invalid reply count");
+        anyhow::ensure!(
+            reply_count > 0 && reply_count <= MAX_BATCH,
+            "invalid reply count"
+        );
         anyhow::ensure!(
             wire.len() < 512 * 1024,
             "control transaction exceeds budget"
@@ -747,7 +754,7 @@ impl Inspector {
             total = total.checked_add(bytes).context("wire budget overflow")?;
             anyhow::ensure!(
                 total <= MAX_TRANSFER,
-                "tmux batch exceeds 8 MiB wire budget"
+                "tmux batch exceeds 32 MiB wire budget"
             );
             for event in events {
                 match event {
@@ -810,7 +817,10 @@ impl Inspector {
         reply_count: usize,
         deadline: time::Instant,
     ) -> anyhow::Result<Vec<tmuxctl::CommandId>> {
-        anyhow::ensure!(reply_count > 0 && reply_count <= 256, "invalid reply count");
+        anyhow::ensure!(
+            reply_count > 0 && reply_count <= MAX_BATCH,
+            "invalid reply count"
+        );
         anyhow::ensure!(
             wire.len() < 512 * 1024,
             "control transaction exceeds budget"
@@ -1341,7 +1351,7 @@ impl Inspector {
                 .context("wire budget overflow")?;
             anyhow::ensure!(
                 pending.wire_bytes <= MAX_TRANSFER,
-                "tmux input pipeline exceeds 8 MiB wire budget"
+                "tmux input pipeline exceeds 32 MiB wire budget"
             );
         }
 
