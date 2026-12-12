@@ -118,6 +118,9 @@ pub(crate) struct Workspace {
     /// Where saved tabs live. None disables persistence entirely, which is what
     /// happens with no home directory and in the demo.
     store: Option<path::PathBuf>,
+    /// The last save's failure. Saving keeps being retried; only a change
+    /// in the failure (or the recovery) is announced.
+    save_error: Option<String>,
     fps: u32,
     idle: u32,
     sidebar_width: u16,
@@ -558,6 +561,7 @@ impl Workspace {
                 .then(desktop::home_path)
                 .flatten()
                 .map(|home| store::path(&home)),
+            save_error: None,
             fps: store::DEFAULT_FPS,
             idle: store::DEFAULT_IDLE,
             sidebar_width: store::DEFAULT_SIDEBAR_WIDTH,
@@ -1009,9 +1013,21 @@ impl Workspace {
             open_secs: self.open_secs.min(store::MAX_OPEN_SECS),
             effect: self.effect,
         };
-        if let Err(error) = store::save(&file, &saved) {
-            self.notice = Some(format!("Could not save tabs: {error:#}"));
-            self.store = None;
+        // A full disk or a briefly unwritable directory is retried on the
+        // next change and at shutdown, rather than ending persistence.
+        match store::save(&file, &saved) {
+            Ok(()) => {
+                if self.save_error.take().is_some() {
+                    self.notice = Some("Tabs are saved again.".to_owned());
+                }
+            }
+            Err(error) => {
+                let error = format!("{error:#}");
+                if self.save_error.as_deref() != Some(error.as_str()) {
+                    self.notice = Some(format!("Could not save tabs: {error}"));
+                }
+                self.save_error = Some(error);
+            }
         }
     }
 
@@ -3047,6 +3063,56 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_save_is_retried_on_the_next_change() {
+        let directory = std::env::temp_dir().join(format!(
+            "starcom-save-retry-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        std::fs::create_dir_all(&directory).unwrap();
+        // A file where the store's directory belongs makes every write fail.
+        let blocked = directory.join("starcom");
+        std::fs::write(&blocked, b"").unwrap();
+        let file = blocked.join("workspace.conf");
+
+        let mut workspace = idle_workspace(Some(file.clone()));
+        workspace.persist();
+        assert!(workspace.save_error.is_some());
+        assert!(
+            workspace
+                .notice
+                .take()
+                .unwrap()
+                .starts_with("Could not save tabs")
+        );
+        workspace.persist();
+        assert!(
+            workspace.notice.is_none(),
+            "the same failure is announced once"
+        );
+
+        std::fs::remove_file(&blocked).unwrap();
+        workspace.font_size = 17;
+        workspace.persist();
+        assert!(workspace.save_error.is_none());
+        assert_eq!(
+            workspace.notice.take().as_deref(),
+            Some("Tabs are saved again.")
+        );
+        assert_eq!(store::load(&file).unwrap().unwrap().font_size, 17);
+    }
+
+    #[test]
     fn saved_tabs_resume_their_saved_host_and_session_automatically() {
         let directory = std::env::temp_dir().join(format!(
             "starcom-workspace-{}-{:?}",
@@ -3424,6 +3490,7 @@ mod tests {
             config_error: None,
             notice: None,
             store,
+            save_error: None,
             fps: store::DEFAULT_FPS,
             idle: store::DEFAULT_IDLE,
             sidebar_width: store::DEFAULT_SIDEBAR_WIDTH,

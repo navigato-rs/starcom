@@ -88,6 +88,8 @@
   32. Each snapshot covers the whole managed tmux session, so the old limit
   failed every tab on a host with, say, eight four-pane sessions; a 32-pane
   snapshot also exceeded the 128-command queue and failed at 32 itself.
+- A failed save of the tab list (a full disk, say) is retried on the next
+  change and at exit. It used to stop saving until restart.
 - Enter in the new-session field creates that window, the same as clicking
   **Create**.
 - Creating a session refuses a name that already exists on that server. Each
