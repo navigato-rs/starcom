@@ -97,6 +97,10 @@
   The pane's A and M letters are grey when off instead of an alarming red,
   and the K letter, which was always green, is gone: the controls only
   show on the pane that takes keys.
+- A pane holding a selection no longer copies the selected text every frame
+  to learn that a selection exists (0.4 ms per frame for a 130 KB selection
+  in a release build), and the link under the pointer is looked up only when
+  a click or drag starts, not on every pane every frame.
 
 ## v0.3.1
 
