@@ -569,6 +569,12 @@ impl View {
         self.window_closed
     }
 
+    /// A window closed before this view's snapshot was taken. The snapshot
+    /// already lacks it; this only tells the workspace the close was real.
+    pub(crate) fn record_closed_window(&mut self, window: tmuxctl::WindowId) {
+        self.closed_windows.insert(window);
+    }
+
     pub(crate) fn take_closed_windows(&mut self) -> collections::BTreeSet<tmuxctl::WindowId> {
         std::mem::take(&mut self.closed_windows)
     }
@@ -619,6 +625,25 @@ impl View {
             self.session_closed = (self.window_closed && self.windows.len() == 1)
                 || (self.panes.len() == 1 && !explicitly_detached);
             self.disconnect();
+            return;
+        }
+        // A deliberate close must survive a pending resync, or the window
+        // goes missing from the next snapshot and its tab turns red instead
+        // of closing. tmux reports `%unlinked-window-close` when a
+        // non-current window's final pane exits, even though that window
+        // belongs to the attached session; both remove the same logical tab.
+        if let tmuxctl::Notification::WindowClose(window)
+        | tmuxctl::Notification::UnlinkedWindowClose(window) = notification
+        {
+            // Recorded whatever it is: only a tab bound to this id closes,
+            // and a window created since the snapshot has one. tmux also
+            // reports windows of other sessions closing, which neither end
+            // this session nor need a resync.
+            self.closed_windows.insert(window);
+            if self.windows.contains_key(&window) {
+                self.window_closed = true;
+                self.invalidate_window(window);
+            }
             return;
         }
         if self.status != Status::Watching {
@@ -682,15 +707,6 @@ impl View {
             | tmuxctl::Notification::SessionWindowChanged { .. }
             | tmuxctl::Notification::ClientSessionChanged { .. }
             | tmuxctl::Notification::PaneModeChanged(_) => {}
-            // tmux reports `%unlinked-window-close` when a non-current window's
-            // final pane exits, even though that window belongs to the attached
-            // session. Both notifications remove the same logical Starcom tab.
-            tmuxctl::Notification::WindowClose(window)
-            | tmuxctl::Notification::UnlinkedWindowClose(window) => {
-                self.window_closed = true;
-                self.closed_windows.insert(window);
-                self.invalidate_window(window);
-            }
             tmuxctl::Notification::LayoutChange { window, .. } => {
                 self.invalidate_window(window);
             }
@@ -1163,6 +1179,46 @@ mod tests {
             collections::BTreeSet::from([tmuxctl::WindowId(2)])
         );
         assert!(view.take_closed_windows().is_empty());
+    }
+
+    #[test]
+    fn another_sessions_window_closing_leaves_this_session_alone() {
+        let pane = Pane::restore(state(12, 3), &lines(&["", "", ""]), &[], &[], 0).unwrap();
+        let mut view = View::new(tmuxctl::SessionId(0), vec![pane]).unwrap();
+        // tmux 3.8 sends this to a client attached to `starcom` when a window
+        // of an unrelated session closes.
+        view.apply(tmuxctl::Notification::UnlinkedWindowClose(
+            tmuxctl::WindowId(9),
+        ));
+        assert_eq!(view.status(), Status::Watching, "no resync");
+        assert!(!view.window_closed(), "this one-window session goes on");
+        view.apply(tmuxctl::Notification::Exit(Some("detached".into())));
+        assert!(!view.session_closed());
+    }
+
+    #[test]
+    fn a_window_closed_during_a_resync_is_still_reported() {
+        let pane = Pane::restore(state(12, 3), &lines(&["", "", ""]), &[], &[], 0).unwrap();
+        let mut view = View::new(tmuxctl::SessionId(0), vec![pane]).unwrap();
+        // A layout change already asked for a resync; the user then exits the
+        // last shell of another window before the new snapshot is taken.
+        view.apply(tmuxctl::Notification::Output {
+            pane: tmuxctl::PaneId(9),
+            bytes: b"unknown pane".to_vec(),
+        });
+        assert_eq!(view.status(), Status::NeedsResync);
+        view.apply(tmuxctl::Notification::WindowClose(tmuxctl::WindowId(2)));
+
+        // The replacement snapshot no longer lists window 2. Without the
+        // carried close, its tab would turn red as a missing window.
+        let pane = Pane::restore(state(12, 3), &lines(&["", "", ""]), &[], &[], 0).unwrap();
+        let mut replacement = View::new(tmuxctl::SessionId(0), vec![pane]).unwrap();
+        replacement.record_closed_window(tmuxctl::WindowId(4));
+        replacement.preserve_history_offsets(&view);
+        assert_eq!(
+            replacement.take_closed_windows(),
+            collections::BTreeSet::from([tmuxctl::WindowId(2), tmuxctl::WindowId(4)])
+        );
     }
 
     #[test]

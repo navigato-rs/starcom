@@ -119,6 +119,8 @@
 - A `#` in a session name stays literal. tmux expands formats in window and
   session names, so `fix #Hotfix` became the host name and `#(…)` ran a
   command on the server.
+- Closing a session's last pane while its server was resynchronizing closes
+  the tab, instead of turning it red as a missing window.
 
 ## v0.3.1
 
