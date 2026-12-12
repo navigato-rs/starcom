@@ -564,6 +564,8 @@ pub(crate) fn configure(ctx: &egui::Context) {
     style.animation_time = 0.0;
     style.spacing.item_spacing = egui::vec2(7.0, 6.0);
     style.visuals.panel_fill = egui::Color32::from_rgb(27, 30, 36);
+    // egui's pure red is about 4:1 against the panel; this is above 6:1.
+    style.visuals.error_fg_color = egui::Color32::from_rgb(255, 118, 108);
     ctx.set_global_style(style);
 }
 
