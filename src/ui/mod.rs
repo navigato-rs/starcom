@@ -10,7 +10,7 @@ mod terminal;
 use std::{collections, fs, path, sync, thread, time};
 
 use crate::{
-    core, desktop, input as terminal_input, reconnect, session, sessions, snapshot, ssh,
+    core, desktop, input as terminal_input, reconnect, saved, session, sessions, snapshot, ssh,
     ssh_config, store,
 };
 
@@ -442,6 +442,9 @@ pub struct DesktopUi {
     /// Recovery asked for while `~/.ssh/config` was unreadable; it runs after
     /// the config is read again, if it loads.
     recover_after_reload: Option<RecoverKind>,
+    /// Creating a missing managed session also recreates the windows
+    /// recorded on the server. On unless unchecked on the + screen.
+    restore_saved: bool,
     /// Migration selects its first managed window and connects on the next
     /// form frame through the ordinary attachment path.
     connect_after_migration: bool,
@@ -524,6 +527,7 @@ impl DesktopUi {
             creating: None,
             selected_other: None,
             recover_after_reload: None,
+            restore_saved: true,
             connect_after_migration: false,
             upload: None,
             upload_progress: None,
@@ -671,6 +675,14 @@ impl DesktopUi {
         self.listed_destination = self.form.destination().to_owned();
         self.form.session.clone_from(&name);
         self.creating = Some(name);
+    }
+
+    pub(crate) fn restore_choice(&self) -> sessions::Restore {
+        if self.restore_saved {
+            sessions::Restore::Saved
+        } else {
+            sessions::Restore::Fresh
+        }
     }
 
     #[cfg(test)]
@@ -1401,6 +1413,18 @@ impl DesktopUi {
                                 let pending = self.creating.as_ref().filter(|name| {
                                     !found.managed.iter().any(|summary| summary.name == **name)
                                 });
+                                if found.managed.is_empty() {
+                                    if let Some(ref saved) = found.saved {
+                                        show_saved_record(ui, saved, &mut self.restore_saved);
+                                    } else if let Some(ref error) = found.saved_error {
+                                        ui.colored_label(
+                                            ui.visuals().warn_fg_color,
+                                            format!(
+                                                "The sessions recorded on this host could not be read: {error}"
+                                            ),
+                                        );
+                                    }
+                                }
                                 if found.managed.is_empty()
                                     && found.other.is_empty()
                                     && pending.is_none()
@@ -2907,7 +2931,9 @@ impl RecoverKind {
     fn hover(self) -> &'static str {
         match self {
             Self::Recreate => {
-                "Create a new empty window with this session name on the same server."
+                "Create a new empty window with this session name on the same server. If the \
+                 server's tmux sessions are gone (a reboot, or tmux was stopped), every session \
+                 Starcom recorded there comes back too, with its panes, directories, and notes."
             }
             Self::Reconnect => "Attempt to reconnect to this server.",
         }
@@ -3374,6 +3400,41 @@ fn create_name_taken(
         && (unavailable.contains(name)
             || listing
                 .is_some_and(|found| found.managed.iter().any(|summary| summary.name == name)))
+}
+
+/// What creating the missing managed session would bring back, and the
+/// choice to bring it back.
+fn show_saved_record(ui: &mut egui::Ui, saved: &saved::Summary, restore: &mut bool) {
+    let now = time::SystemTime::now()
+        .duration_since(time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let mut names = saved.names.join(", ");
+    if names.chars().count() > 160 {
+        names = names.chars().take(159).chain(['…']).collect();
+    }
+    let count = saved.names.len();
+    ui.label(format!(
+        "Recorded on this host {}: {count} session{} ({} pane{}): {names}",
+        describe_age(now.saturating_sub(saved.saved_at)),
+        if count == 1 { "" } else { "s" },
+        saved.panes,
+        if saved.panes == 1 { "" } else { "s" },
+    ));
+    ui.checkbox(restore, "Restore them with the next new session")
+        .on_hover_text(
+            "Starcom's tmux session on this host is gone, as after a reboot or a stopped tmux. \
+             Creating a session recreates every recorded session with its panes, working \
+             directories, layout, and notes. Programs that were running are not restarted.",
+        );
+}
+
+fn describe_age(seconds: u64) -> String {
+    match seconds {
+        0..120 => "just now".to_owned(),
+        120..7200 => format!("{} minutes ago", seconds / 60),
+        7200..172_800 => format!("{} hours ago", seconds / 3600),
+        _ => format!("{} days ago", seconds / 86_400),
+    }
 }
 
 fn can_recreate_missing_session(state: &desktop::State, logical_missing: bool) -> bool {
@@ -4528,6 +4589,7 @@ mod tests {
                 panes: 1,
             }],
             other: Vec::new(),
+            ..Default::default()
         };
         assert!(create_name_taken("work", &unavailable, Some(&listing)));
         assert!(create_name_taken("open", &unavailable, Some(&listing)));

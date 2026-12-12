@@ -50,7 +50,10 @@ refresh slot. A reachable server whose named window is missing offers
 **Recreate**, which creates an empty managed window with that same name and
 attaches to it. If the server is already attached and only this window is gone,
 Recreate runs on that live client and sibling sessions stay green. Recreate
-stays disabled while that name still exists on the server. Selecting either
+stays disabled while that name still exists on the server. When the whole
+managed session is gone (the server rebooted, or tmux was stopped), Recreate
+also brings back every session Starcom recorded on that server; see
+[Recorded sessions](#recorded-sessions). Selecting either
 action never deletes the tab. Leave or Ctrl-Shift-W/Cmd-W closes the registered
 tab; the shared control client detaches only after its last local tab closes.
 The tmux server, windows, and remote jobs continue running. Tabs are green
@@ -234,6 +237,33 @@ environment are not transferred; they are not window state.
 Listing and migration use bounded short-lived connections even when the managed
 workspace is already attached, because discovery also needs the server's other
 sessions. Later creation stays on the existing control stream.
+
+### Recorded sessions
+
+An interactive attachment records its server's managed session on that server,
+in `~/.local/state/starcom/sessions` (mode 0600): every window's name, size,
+and pane layout, each pane's working directory, the active pane, and the
+window's notes. Pane contents, scrollback, and the programs that were running
+are not recorded. The first record is written 30 seconds after attaching, then
+every 5 minutes if anything changed. Read-only attachments never write it.
+
+The write goes through the existing control connection, not a new SSH login:
+the record is placed in a private tmux buffer, and a background `run-shell`
+saves it with a nested `tmux` client, replaces the file atomically, and marks
+the managed session once the file is in place. Starcom reads that mark back to
+confirm the write and reports a failure once in the status line. The last
+record of a different tmux server is kept as `sessions.prev`, so creating a
+fresh session after a reboot cannot overwrite the record a restore needs. A tab
+that uses an explicit tmux socket has its own file, named after the socket.
+
+When the managed session is missing, the + screen reads the record (a second
+short connection, only in that case) and shows how many sessions it holds and
+how old it is. **Create** then recreates all of them first, in one tmux command
+list, and adds the new one if the record lacks it. Uncheck **Restore them with
+the next new session** for a fresh start. A red tab's **Recreate** on such a
+server always restores. Programs are not restarted: each pane starts a shell
+in its recorded directory, or the home directory if that is gone. An existing
+`starcom` session makes the restore fail before anything is created.
 
 ## Terminal input
 

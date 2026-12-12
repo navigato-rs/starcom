@@ -139,6 +139,13 @@ impl Command {
     /// bounded octal-quoted chunks, and pastes/deletes it. Never -w: the remote
     /// clipboard and the user's automatically named paste buffers are untouched.
     pub(crate) fn paste(pane: tmuxctl::PaneId, paste: &input::Paste, buffer: &str) -> Vec<Self> {
+        let mut commands = Self::set_buffer(buffer, paste.as_str().as_bytes());
+        commands.push(Self(format!("paste-buffer -d -p -b {buffer} -t {pane}\n")));
+        commands
+    }
+
+    /// Fill a private named buffer with bounded octal-quoted chunks.
+    fn set_buffer(buffer: &str, data: &[u8]) -> Vec<Self> {
         assert!(!buffer.is_empty() && buffer.len() <= 128);
         assert!(
             buffer
@@ -146,7 +153,7 @@ impl Command {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         );
         let mut commands = Vec::new();
-        for (index, chunk) in paste.as_str().as_bytes().chunks(768).enumerate() {
+        for (index, chunk) in data.chunks(768).enumerate() {
             let append = if index == 0 { "" } else { "-a " };
             // `set-buffer` parses option-looking buffer contents even when the
             // argument was quoted. End option parsing before the octal data so
@@ -161,8 +168,51 @@ impl Command {
             line.push_str("\"\n");
             commands.push(Self(line));
         }
-        commands.push(Self(format!("paste-buffer -d -p -b {buffer} -t {pane}\n")));
         commands
+    }
+
+    /// Write the saved-sessions record to `~/.local/state/starcom/<file>` on
+    /// the server, through tmux: the content goes into a private buffer, and a
+    /// background `run-shell` saves it with a nested `tmux` client (which finds
+    /// this server through `$TMUX`), replaces the file atomically, and marks
+    /// the managed session with `mark` once the file is in place. The script
+    /// prints nothing and exits 0, because tmux would put any output or failure
+    /// message on the control stream outside a reply. The last save of a
+    /// different tmux server is kept once as `<file>.prev`.
+    ///
+    /// Every interpolated value is checked to be digits, letters, or `-`.
+    #[cfg(feature = "gui")]
+    pub(crate) fn save_sessions(
+        buffer: &str,
+        data: &[u8],
+        file: &str,
+        instance: &str,
+        mark: &str,
+    ) -> Vec<Self> {
+        let plain = |text: &str| {
+            !text.is_empty()
+                && text.len() <= 128
+                && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        assert!(plain(file) && plain(mark));
+        assert!(plain(instance) && instance.bytes().all(|b| b.is_ascii_digit() || b == b'-'));
+        let mut commands = Self::set_buffer(buffer, data);
+        commands.push(Self(format!(
+            "run-shell -b 'umask 077; d=\"$HOME/.local/state/starcom\"; f=\"$d/{file}\"; \
+             t=\"$f.$$\"; {{ mkdir -p \"$d\" && tmux save-buffer -b {buffer} \"$t\" && \
+             {{ [ ! -f \"$f\" ] || grep -qx \"instance {instance}\" \"$f\" || \
+             mv -f \"$f\" \"$f.prev\"; }} && mv -f \"$t\" \"$f\" && \
+             tmux set-option -t \"=starcom:\" @starcom-saved {mark}; }} >/dev/null 2>&1; \
+             rm -f \"$t\" >/dev/null 2>&1; tmux delete-buffer -b {buffer} >/dev/null 2>&1; \
+             exit 0'\n"
+        )));
+        commands
+    }
+
+    /// The mark the last completed save left on the managed session.
+    #[cfg(feature = "gui")]
+    pub(crate) fn saved_mark() -> Self {
+        Self("show-options -qv -t =starcom: @starcom-saved\n".to_owned())
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -174,13 +224,12 @@ impl Command {
     }
 }
 
-/// Quote one value for the remote POSIX shell that runs the exec command.
-/// Rejects control characters outright rather than trying to encode them.
-/// A window or session name written by `new-session -s`, `new-window -n`,
+/// A window, session name, or start directory written by `new-session -s`, `new-window -n`,
 /// `break-pane -n`, `rename-window`, or `rename-session`. tmux expands formats
 /// in those names, so `#H` would become the host name and `#(…)` would run a
 /// command on the server; doubling every `#` keeps the name literal. A `-t`
-/// target is not expanded and takes the plain [`shell_quote`].
+/// target is not expanded and takes the plain [`shell_quote`]. `-c` expands
+/// formats too (`-c '#{pane_current_path}'` is the usual idiom).
 pub(crate) fn name_quote(name: &str) -> anyhow::Result<String> {
     anyhow::ensure!(
         name.len() <= 4096,
@@ -189,6 +238,8 @@ pub(crate) fn name_quote(name: &str) -> anyhow::Result<String> {
     shell_quote(&name.replace('#', "##"))
 }
 
+/// Quote one value for the remote POSIX shell that runs the exec command.
+/// Rejects control characters outright rather than trying to encode them.
 pub(crate) fn shell_quote(value: &str) -> anyhow::Result<String> {
     anyhow::ensure!(
         !value.is_empty() && value.len() <= 4096 && !value.chars().any(char::is_control),
@@ -305,6 +356,42 @@ mod tests {
                 .as_str()
                 .contains("-n 'fix ##Hotfix ##(id) ##'")
         );
+    }
+
+    #[test]
+    #[cfg(feature = "gui")]
+    fn a_save_is_one_silent_background_script() {
+        let commands = Command::save_sessions(
+            "starcom-abc-save",
+            "starcom-sessions 1\n".repeat(60).as_bytes(),
+            "sessions",
+            "4242-0-1765400000",
+            "00ff00ff00ff00ff",
+        );
+        assert_eq!(commands.len(), 3, "two 768-byte chunks and the script");
+        assert!(
+            commands[0]
+                .as_str()
+                .starts_with("set-buffer -b starcom-abc-save -- \"")
+        );
+        assert!(
+            commands[1]
+                .as_str()
+                .starts_with("set-buffer -a -b starcom-abc-save -- \"")
+        );
+        let script = commands[2].as_str();
+        if let Ok(path) = std::env::var("STARCOM_DUMP_SAVE_SCRIPT") {
+            let all: String = commands.iter().map(Command::as_str).collect();
+            std::fs::write(path, all).unwrap();
+        }
+        assert!(script.starts_with("run-shell -b '") && script.ends_with("exit 0'\n"));
+        // One control line inside tmux's single quotes, with nothing that tmux
+        // format expansion would touch.
+        assert_eq!(script.matches('\n').count(), 1);
+        assert_eq!(script.matches('\'').count(), 2);
+        assert!(!script.contains('#'));
+        assert!(script.len() < 4096);
+        assert!(script.contains("@starcom-saved 00ff00ff00ff00ff;"));
     }
 
     #[test]

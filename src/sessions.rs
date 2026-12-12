@@ -8,9 +8,11 @@ use std::{collections, io, thread, time};
 
 use anyhow::Context;
 
-use crate::{command, core, inspect, ssh};
+use crate::{command, core, inspect, saved, ssh};
 
 const MAX_OUTPUT: usize = 64 * 1024;
+/// A restore is one remote command line.
+const MAX_RESTORE_WIRE: usize = 256 * 1024;
 /// How long to wait after EOF for the remote exit status. OpenSSH sends it
 /// right after EOF; a server that never sends one falls back to stderr.
 const EXIT_GRACE: time::Duration = time::Duration::from_millis(500);
@@ -72,6 +74,18 @@ impl OtherSession {
 pub struct Listing {
     pub managed: Vec<Summary>,
     pub other: Vec<OtherSession>,
+    /// Read only while the managed session is missing: what creating it
+    /// would restore.
+    pub saved: Option<saved::Summary>,
+    pub saved_error: Option<String>,
+}
+
+/// Whether creating a missing managed session first recreates the windows
+/// recorded on the server.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Restore {
+    Saved,
+    Fresh,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -105,11 +119,26 @@ pub fn discover(options: &ssh::Options, socket: Option<&str>) -> anyhow::Result<
 /// Create a named window, creating the managed session when it does not exist.
 /// This may start a tmux server, which is why it exists only behind an explicit
 /// action and never runs itself.
+/// The host listing for the + screen. When the managed session is missing,
+/// the record kept on the server is read too (a second short connection, only
+/// in that case), so the screen can say what Create would restore.
+pub fn list(options: &ssh::Options, socket: Option<&str>) -> anyhow::Result<Listing> {
+    let mut listing = discover(options, socket)?;
+    if listing.managed.is_empty() {
+        match read_saved(options, socket) {
+            Ok(saved) => listing.saved = saved.map(|saved| saved.summary()),
+            Err(error) => listing.saved_error = Some(format!("{error:#}")),
+        }
+    }
+    Ok(listing)
+}
+
 pub fn create(
     options: &ssh::Options,
     socket: Option<&str>,
     window: &core::SessionName,
     size: core::Size,
+    restore: Restore,
 ) -> anyhow::Result<()> {
     let existing = discover(options, socket)?.managed;
     anyhow::ensure!(
@@ -119,6 +148,20 @@ pub fn create(
         "a logical session named '{}' already exists",
         window.as_str()
     );
+    if existing.is_empty() && restore == Restore::Saved {
+        // An unreadable record does not block an explicit create: the user
+        // asked for this session, and the + screen already showed the error.
+        if let Ok(Some(saved)) = read_saved(options, socket) {
+            let mut wire = tmux(socket, false)?;
+            wire.push(' ');
+            wire.push_str(&restore_commands(&saved, window, size)?.join(" \\; "));
+            anyhow::ensure!(
+                wire.len() <= MAX_RESTORE_WIRE,
+                "the saved sessions are too large"
+            );
+            return run(options, &wire).map(|_| ());
+        }
+    }
     let mut wire = tmux(socket, false)?;
     if existing.is_empty() {
         wire.push_str(&format!(
@@ -334,6 +377,132 @@ fn rename_window(window: tmuxctl::WindowId, name: &core::SessionName) -> anyhow:
     ))
 }
 
+/// Read `~/.local/state/starcom/<file>` through the user's shell. `sh -c`
+/// keeps the expansion POSIX whatever the login shell is; a missing file is
+/// simply no record.
+fn read_saved(
+    options: &ssh::Options,
+    socket: Option<&str>,
+) -> anyhow::Result<Option<saved::Saved>> {
+    let wire = format!(
+        "exec sh -c 'cat -- \"$HOME/.local/state/starcom/{}\" 2>/dev/null; exit 0'",
+        saved::file_name(socket)
+    );
+    let text = run_limited(options, &wire, saved::MAX_BYTES)?;
+    if text.is_empty() {
+        return Ok(None);
+    }
+    saved::parse(&text)
+        .map(Some)
+        .context("the sessions recorded on this server could not be read")
+}
+
+/// One tmux command list that recreates the managed session from its record:
+/// each window with its directory, then its other panes, its layout, its
+/// active pane, and its notes. Commands that were running are not restarted.
+/// A list stops at its first failing command, so only checked layouts are
+/// applied, and the session itself is created first: if it exists already,
+/// nothing is created at all.
+fn restore_commands(
+    saved: &saved::Saved,
+    requested: &core::SessionName,
+    size: core::Size,
+) -> anyhow::Result<Vec<String>> {
+    let extra;
+    let mut windows: Vec<&saved::Window> = saved.windows.iter().collect();
+    if !windows
+        .iter()
+        .any(|window| window.name == requested.as_str())
+    {
+        extra = saved::Window {
+            name: requested.as_str().to_owned(),
+            width: size.columns(),
+            height: size.rows(),
+            layout: None,
+            panes: vec![saved::Pane {
+                path: String::new(),
+                active: true,
+            }],
+            notes: Vec::new(),
+        };
+        windows.push(&extra);
+    }
+    // Room for every window's splits before its layout is applied.
+    let width = windows
+        .iter()
+        .map(|window| window.width)
+        .chain([size.columns(), 80])
+        .max()
+        .unwrap_or(80);
+    let height = windows
+        .iter()
+        .map(|window| window.height)
+        .chain([size.rows(), 24])
+        .max()
+        .unwrap_or(24);
+    let directory = |path: &str| -> anyhow::Result<String> {
+        if path.is_empty() {
+            Ok(String::new())
+        } else {
+            Ok(format!(" -c {}", command::name_quote(path)?))
+        }
+    };
+    let mut commands = Vec::new();
+    for (index, window) in windows.iter().enumerate() {
+        let first = window
+            .panes
+            .first()
+            .context("a saved window has no panes")?;
+        if index == 0 {
+            commands.push(format!(
+                "new-session -d -s {} -n {}{} -x {width} -y {height}",
+                command::name_quote(MANAGED_SESSION)?,
+                command::name_quote(&window.name)?,
+                directory(&first.path)?
+            ));
+        } else {
+            // Not -d: the new window becomes current, so the commands that
+            // follow apply to it.
+            commands.push(format!(
+                "new-window -t {} -n {}{}",
+                command::shell_quote(&format!("={MANAGED_SESSION}:"))?,
+                command::name_quote(&window.name)?,
+                directory(&first.path)?
+            ));
+        }
+        for pane in &window.panes[1..] {
+            // Splitting the newest pane over and over runs out of room;
+            // tiling after each split keeps space for the next.
+            commands.push(format!("split-window{}", directory(&pane.path)?));
+            commands.push("select-layout tiled".to_owned());
+        }
+        if window.panes.len() > 1
+            && let Some(ref layout) = window.layout
+        {
+            commands.push(format!("select-layout {}", command::shell_quote(layout)?));
+        }
+        // The newest pane is current; count back to the saved active one.
+        if let Some(active) = window.panes.iter().position(|pane| pane.active) {
+            let back = window.panes.len() - 1 - active;
+            if back != 0 {
+                commands.push(format!("select-pane -t .-{back}"));
+            }
+        }
+        for (name, value) in &window.notes {
+            let value = if value.is_empty() {
+                "''".to_owned()
+            } else {
+                command::shell_quote(value)?
+            };
+            commands.push(format!(
+                "set-option -w -- {} {value}",
+                command::shell_quote(name)?
+            ));
+        }
+    }
+    Ok(commands)
+}
+
 fn tmux(socket: Option<&str>, no_start: bool) -> anyhow::Result<String> {
     let mut wire = if no_start {
         "exec tmux -N".to_owned()
@@ -358,6 +527,10 @@ fn command_list(socket: Option<&str>, commands: &[String]) -> anyhow::Result<Str
 /// One bounded, non-PTY command. Separate from the control-mode attachment: it
 /// opens its own connection, runs one command, and closes.
 fn run(options: &ssh::Options, wire: &str) -> anyhow::Result<String> {
+    run_limited(options, wire, MAX_OUTPUT)
+}
+
+fn run_limited(options: &ssh::Options, wire: &str, limit: usize) -> anyhow::Result<String> {
     let deadline = time::Instant::now() + options.timeout;
     let mut channel = ssh::Connection::connect(options)?.exec(wire)?;
     let mut stdout = Vec::new();
@@ -383,8 +556,9 @@ fn run(options: &ssh::Options, wire: &str) -> anyhow::Result<String> {
                         Stream::Stderr => &mut stderr,
                     };
                     anyhow::ensure!(
-                        sink.len() + count <= MAX_OUTPUT,
-                        "remote output exceeds {MAX_OUTPUT} bytes"
+                        sink.len() + count <= limit.max(MAX_OUTPUT),
+                        "remote output exceeds {} bytes",
+                        limit.max(MAX_OUTPUT)
                     );
                     sink.extend_from_slice(&buffer[..count]);
                 }
@@ -564,6 +738,7 @@ fn parse(output: &str) -> anyhow::Result<Listing> {
     Ok(Listing {
         managed,
         other: other.into_values().collect(),
+        ..Listing::default()
     })
 }
 
@@ -593,6 +768,88 @@ mod tests {
         assert_eq!(listing.other[0].windows[1].index, 2);
         assert_eq!(listing.other[0].describe_panes(), "1 pane + 1 pane");
         assert_eq!(parse("").unwrap(), Listing::default());
+    }
+
+    #[test]
+    fn a_restore_recreates_every_recorded_window_in_one_list() {
+        let rect = |left, top, width, height| saved::Rect {
+            left,
+            top,
+            width,
+            height,
+        };
+        let (layout, _) = saved::arrange(&[
+            rect(0, 0, 60, 40),
+            rect(61, 0, 59, 20),
+            rect(61, 21, 59, 19),
+        ])
+        .unwrap();
+        let pane = |path: &str, active| saved::Pane {
+            path: path.into(),
+            active,
+        };
+        let record = saved::Saved {
+            saved_at: 1,
+            instance: "1-0-1".into(),
+            windows: vec![
+                saved::Window {
+                    name: "fix #Hotfix".into(),
+                    width: 120,
+                    height: 40,
+                    layout: Some(layout.clone()),
+                    panes: vec![
+                        pane("/usr", true),
+                        pane("/tmp/a b", false),
+                        pane("/etc", false),
+                    ],
+                    notes: vec![
+                        ("@ticket".into(), "--force; $(id)".into()),
+                        ("@empty".into(), String::new()),
+                    ],
+                },
+                saved::Window {
+                    name: "logs".into(),
+                    width: 80,
+                    height: 24,
+                    layout: None,
+                    panes: vec![pane("", true)],
+                    notes: Vec::new(),
+                },
+            ],
+        };
+        let requested = core::SessionName::new("new one").unwrap();
+        let commands =
+            restore_commands(&record, &requested, core::Size::new(100, 30).unwrap()).unwrap();
+        if let Ok(path) = std::env::var("STARCOM_DUMP_RESTORE") {
+            std::fs::write(path, commands.join(" \\; ")).unwrap();
+        }
+        assert_eq!(
+            commands,
+            [
+                "new-session -d -s 'starcom' -n 'fix ##Hotfix' -c '/usr' -x 120 -y 40".to_owned(),
+                "split-window -c '/tmp/a b'".to_owned(),
+                "select-layout tiled".to_owned(),
+                "split-window -c '/etc'".to_owned(),
+                "select-layout tiled".to_owned(),
+                format!("select-layout '{layout}'"),
+                "select-pane -t .-2".to_owned(),
+                "set-option -w -- '@ticket' '--force; $(id)'".to_owned(),
+                "set-option -w -- '@empty' ''".to_owned(),
+                "new-window -t '=starcom:' -n 'logs'".to_owned(),
+                // Not in the record: created as asked, after the others.
+                "new-window -t '=starcom:' -n 'new one'".to_owned(),
+            ]
+        );
+        // Asking for a recorded window does not add a second one.
+        let logs = core::SessionName::new("logs").unwrap();
+        let again = restore_commands(&record, &logs, core::Size::default()).unwrap();
+        assert_eq!(
+            again
+                .iter()
+                .filter(|line| line.contains("-n 'logs'"))
+                .count(),
+            1
+        );
     }
 
     #[test]

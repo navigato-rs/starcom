@@ -8,7 +8,7 @@ use std::{collections, env, path, sync, thread, time};
 use anyhow::Context;
 
 use crate::{
-    core, input, inspect, reconnect, session, sessions, snapshot, ssh, terminal, ui, window,
+    core, input, inspect, reconnect, saved, session, sessions, snapshot, ssh, terminal, ui, window,
 };
 
 #[derive(Clone)]
@@ -119,6 +119,15 @@ const MAX_PENDING_ACTIONS: usize = 64;
 const MAX_PENDING_BYTES: usize = 128 * 1024;
 const MAX_PENDING_OPTION_EDITS: usize = 64;
 const OPTION_REFRESH_INTERVAL: time::Duration = time::Duration::from_secs(15);
+/// How often a changed managed session is recorded on its server.
+const SAVE_INTERVAL: time::Duration = time::Duration::from_secs(300);
+/// The first record after attaching: soon, so a session restored or created
+/// moments ago is on disk before the next surprise, but not on every glance.
+const FIRST_SAVE_DELAY: time::Duration = time::Duration::from_secs(30);
+/// A background save is read back after this long.
+const SAVE_CHECK_DELAY: time::Duration = time::Duration::from_secs(10);
+/// A capture that raced a layout change tries again after this long.
+const SAVE_RETRY_DELAY: time::Duration = time::Duration::from_secs(60);
 
 /// A UI action is bound to the exact connection and reconstructed view in which
 /// it originated. Pane IDs alone are unsafe across a new tmux server/connection.
@@ -183,7 +192,7 @@ enum Query {
     TerminateSession(Connection, sessions::OtherSession),
     /// Explicitly start a session, which starts a server if none is running.
     /// Only a button produces this; no failure path ever does.
-    CreateSession(Connection, core::Size),
+    CreateSession(Connection, core::Size, sessions::Restore),
 }
 
 /// The outcome of the last discovery request, for the connection form.
@@ -647,8 +656,16 @@ impl Client {
 
     /// Explicitly bootstrap a managed session/window. This may start tmux,
     /// which is why only a deliberate action reaches it.
-    pub fn create_session(&self, connection: Connection, size: core::Size) -> anyhow::Result<()> {
-        self.query(Query::CreateSession(connection, size))
+    /// Create a logical session. When the server's managed session is
+    /// missing, `restore` decides whether the windows recorded on the server
+    /// come back with it.
+    pub fn create_session(
+        &self,
+        connection: Connection,
+        size: core::Size,
+        restore: sessions::Restore,
+    ) -> anyhow::Result<()> {
+        self.query(Query::CreateSession(connection, size, restore))
     }
 
     fn query(&self, request: Query) -> anyhow::Result<()> {
@@ -657,7 +674,7 @@ impl Client {
             Query::ListSessions(ref connection)
             | Query::MigrateSession(ref connection, _)
             | Query::TerminateSession(ref connection, _)
-            | Query::CreateSession(ref connection, _) => connection,
+            | Query::CreateSession(ref connection, _, _) => connection,
         };
         connection.options.validate()?;
         let mut state = self.lock();
@@ -1189,7 +1206,7 @@ fn worker_loop(shared: Shared, wake: Wake) {
 fn run_query(shared: Shared, wake: Wake, epoch: u64, query: Query) {
     let outcome = match query {
         Query::ListSessions(ref connection) => {
-            sessions::discover(&connection.options, connection.socket.as_deref())
+            sessions::list(&connection.options, connection.socket.as_deref())
                 .map(Discovery::Sessions)
         }
         Query::MigrateSession(ref connection, ref source) => {
@@ -1211,11 +1228,12 @@ fn run_query(shared: Shared, wake: Wake, epoch: u64, query: Query) {
             sessions::terminate(&connection.options, connection.socket.as_deref(), source)
                 .map(Discovery::Sessions)
         }
-        Query::CreateSession(ref connection, size) => sessions::create(
+        Query::CreateSession(ref connection, size, restore) => sessions::create(
             &connection.options,
             connection.socket.as_deref(),
             &connection.window,
             size,
+            restore,
         )
         .map(|()| Discovery::Created(connection.window.as_str().to_owned())),
     };
@@ -1534,6 +1552,16 @@ fn watch(
         navigato_support::feature(navigato_support::Feature::Jump);
     }
     *previous = Some(identity);
+    // Only an interactive attachment writes the record: read-only changes
+    // nothing on the server, files included.
+    let mut saver = (connection.access == session::Access::Interactive).then(|| Saver {
+        file: saved::file_name(connection.socket.as_deref()),
+        instance: identity.token(),
+        due: time::Instant::now() + FIRST_SAVE_DELAY,
+        pending: None,
+        stored: None,
+        failed: false,
+    });
     {
         let mut state = shared
             .0
@@ -2204,6 +2232,15 @@ fn watch(
                     next_option_refresh = time::Instant::now() + OPTION_REFRESH_INTERVAL;
                     continue;
                 }
+                if let Some(ref mut saver) = saver
+                    && time::Instant::now() >= saver.due
+                {
+                    if let Some(outcome) = save_step(shared, wake, epoch, &mut inspector, saver)? {
+                        return Ok(outcome);
+                    }
+                    last_alive = reconnect::AliveClock::now();
+                    continue;
+                }
                 // Socket readiness wait, not a repaint timer. Idle reads do not
                 // wake the UI. All network I/O is outside the model mutex.
                 // A pending DECSET 2026 update must expire in 150ms even with
@@ -2222,6 +2259,11 @@ fn watch(
                         .and_then(snapshot::View::sync_deadline)
                         .unwrap_or_else(|| time::Instant::now() + time::Duration::from_secs(30))
                         .min(next_option_refresh)
+                        .min(
+                            saver
+                                .as_ref()
+                                .map_or(next_option_refresh, |saver| saver.due),
+                        )
                 };
                 let notifications = inspector.poll(wait_until)?;
                 let mut state = shared
@@ -2252,6 +2294,249 @@ fn watch(
             }
         }
     }
+}
+
+/// Keeps the server's saved-sessions record current for one attachment.
+struct Saver {
+    file: String,
+    instance: String,
+    due: time::Instant,
+    /// Written in the background; not yet seen on the server.
+    pending: Option<String>,
+    /// The fingerprint the server is known to hold.
+    stored: Option<String>,
+    /// A failure was already reported; report the next one only after a
+    /// success.
+    failed: bool,
+}
+
+const SAVE_FAILED: &str = "Could not record this server's sessions in ~/.local/state/starcom on \
+     the server, so a restore after a reboot would use an older record.";
+
+/// One step of keeping the record current: check a background write, or
+/// capture the session and write it if it changed. Returns an outcome only
+/// when the epoch moved on.
+fn save_step(
+    shared: &Shared,
+    wake: &Wake,
+    epoch: u64,
+    inspector: &mut inspect::Inspector,
+    saver: &mut Saver,
+) -> anyhow::Result<Option<Outcome>> {
+    let lock = || {
+        shared
+            .0
+            .lock()
+            .unwrap_or_else(sync::PoisonError::into_inner)
+    };
+    let apply = |state: &mut State, notifications: Vec<tmuxctl::Notification>| {
+        if notifications.is_empty() {
+            return;
+        }
+        if let Some(ref mut view) = state.view {
+            for event in notifications {
+                view.apply(event);
+            }
+        }
+        wake();
+    };
+    let now = time::Instant::now();
+    if let Some(expected) = saver.pending.take() {
+        let (mark, notifications) = inspector.saved_mark()?;
+        let mut state = lock();
+        if !state.accepts(epoch) {
+            return Ok(Some(Outcome::Cancelled));
+        }
+        apply(&mut state, notifications);
+        if mark.as_deref() == Some(expected.as_str()) {
+            saver.stored = Some(expected);
+            saver.failed = false;
+        } else if !saver.failed {
+            saver.failed = true;
+            state.error = Some(SAVE_FAILED.to_owned());
+            wake();
+        }
+        saver.due = now + SAVE_INTERVAL;
+        return Ok(None);
+    }
+    let captured = {
+        let state = lock();
+        if !state.accepts(epoch) {
+            return Ok(Some(Outcome::Cancelled));
+        }
+        match state.view.as_ref() {
+            Some(view) if view.status() == snapshot::Status::Watching => Some(Captured {
+                windows: view.windows().clone(),
+                panes: view
+                    .panes()
+                    .values()
+                    .map(|pane| {
+                        let rect = saved::Rect {
+                            left: pane.state.left,
+                            top: pane.state.top,
+                            width: pane.state.size.columns(),
+                            height: pane.state.size.rows(),
+                        };
+                        (pane.state.pane, pane.state.window, rect)
+                    })
+                    .collect(),
+                notes: state.window_options.clone(),
+            }),
+            _ => None,
+        }
+    };
+    let Some(captured) = captured else {
+        saver.due = now + SAVE_RETRY_DELAY;
+        return Ok(None);
+    };
+    let directories = inspector.pane_directories()?;
+    {
+        let mut state = lock();
+        if !state.accepts(epoch) {
+            return Ok(Some(Outcome::Cancelled));
+        }
+        apply(&mut state, directories.notifications);
+    }
+    let saved_at = time::SystemTime::now()
+        .duration_since(time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let Some(record) = build_record(&captured, &directories.panes, saved_at, &saver.instance)
+    else {
+        // The panes changed between the view and the directory listing.
+        saver.due = now + SAVE_RETRY_DELAY;
+        return Ok(None);
+    };
+    saver.due = now + SAVE_INTERVAL;
+    let fingerprint = record.fingerprint();
+    if record.windows.is_empty() || saver.stored.as_ref() == Some(&fingerprint) {
+        return Ok(None);
+    }
+    // Another Starcom attached to this server may have recorded it already.
+    let (mark, notifications) = inspector.saved_mark()?;
+    {
+        let mut state = lock();
+        if !state.accepts(epoch) {
+            return Ok(Some(Outcome::Cancelled));
+        }
+        apply(&mut state, notifications);
+    }
+    if mark.as_ref() == Some(&fingerprint) {
+        saver.stored = Some(fingerprint);
+        return Ok(None);
+    }
+    let content = record.render();
+    if content.len() > saved::MAX_BYTES {
+        if !saver.failed {
+            saver.failed = true;
+            let mut state = lock();
+            if state.accepts(epoch) {
+                state.error = Some(
+                    "This server's sessions are too large to record for a restore after a reboot."
+                        .to_owned(),
+                );
+                wake();
+            }
+        }
+        return Ok(None);
+    }
+    let notifications =
+        inspector.write_saved(&content, &saver.file, &saver.instance, &fingerprint)?;
+    {
+        let mut state = lock();
+        if !state.accepts(epoch) {
+            return Ok(Some(Outcome::Cancelled));
+        }
+        apply(&mut state, notifications);
+    }
+    saver.pending = Some(fingerprint);
+    saver.due = now + SAVE_CHECK_DELAY;
+    Ok(None)
+}
+
+/// The parts of a live view a saved record is built from.
+struct Captured {
+    windows: collections::BTreeMap<tmuxctl::WindowId, String>,
+    panes: Vec<(tmuxctl::PaneId, tmuxctl::WindowId, saved::Rect)>,
+    notes: collections::BTreeMap<tmuxctl::WindowId, Vec<core::UserOption>>,
+}
+
+/// `None` when the directory listing does not describe exactly the view's
+/// panes: the layout changed in between, and the next attempt will see it.
+fn build_record(
+    captured: &Captured,
+    directories: &collections::BTreeMap<tmuxctl::PaneId, (bool, String)>,
+    saved_at: u64,
+    instance: &str,
+) -> Option<saved::Saved> {
+    if directories.len() != captured.panes.len()
+        || captured
+            .panes
+            .iter()
+            .any(|&(pane, _, _)| !directories.contains_key(&pane))
+    {
+        return None;
+    }
+    let mut names = collections::BTreeSet::new();
+    let mut windows = Vec::new();
+    for (&window, name) in &captured.windows {
+        // A name Starcom could not open as a tab is not recreated either.
+        if core::SessionName::new(name.clone()).is_err() || !names.insert(name.as_str()) {
+            continue;
+        }
+        let members: Vec<_> = captured
+            .panes
+            .iter()
+            .filter(|&&(_, owner, _)| owner == window)
+            .map(|&(pane, _, rect)| (pane, rect))
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        let rects: Vec<_> = members.iter().map(|&(_, rect)| rect).collect();
+        let (layout, order) = match saved::arrange(&rects) {
+            Some((layout, order)) => (Some(layout), order),
+            None => {
+                let mut order: Vec<_> = (0..members.len()).collect();
+                order.sort_by_key(|&index| (rects[index].top, rects[index].left));
+                (None, order)
+            }
+        };
+        let width = rects.iter().map(|rect| rect.left + rect.width).max()?;
+        let height = rects.iter().map(|rect| rect.top + rect.height).max()?;
+        windows.push(saved::Window {
+            name: name.clone(),
+            width,
+            height,
+            layout,
+            panes: order
+                .into_iter()
+                .map(|index| {
+                    let (active, ref path) = directories[&members[index].0];
+                    saved::Pane {
+                        path: path.clone(),
+                        active,
+                    }
+                })
+                .collect(),
+            notes: captured
+                .notes
+                .get(&window)
+                .map(|notes| {
+                    notes
+                        .iter()
+                        .map(|note| (note.name.as_str().to_owned(), note.value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        });
+    }
+    let record = saved::Saved {
+        saved_at,
+        instance: instance.to_owned(),
+        windows,
+    };
+    record.validate().ok()?;
+    Some(record)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2446,6 +2731,87 @@ mod tests {
             state.view.as_ref(),
             reconnect::Failure::Transport
         ));
+    }
+
+    #[test]
+    fn a_record_describes_every_window_its_panes_and_notes() {
+        let rect = |left, top, width, height| saved::Rect {
+            left,
+            top,
+            width,
+            height,
+        };
+        let (work, logs, bad) = (
+            tmuxctl::WindowId(1),
+            tmuxctl::WindowId(2),
+            tmuxctl::WindowId(3),
+        );
+        let captured = Captured {
+            windows: collections::BTreeMap::from([
+                (work, "work".to_owned()),
+                (logs, "logs".to_owned()),
+                (bad, String::new()),
+            ]),
+            panes: vec![
+                // Listed right pane first; the record follows the layout.
+                (tmuxctl::PaneId(5), work, rect(41, 0, 39, 24)),
+                (tmuxctl::PaneId(4), work, rect(0, 0, 40, 24)),
+                (tmuxctl::PaneId(6), logs, rect(0, 0, 80, 24)),
+                (tmuxctl::PaneId(7), bad, rect(0, 0, 80, 24)),
+            ],
+            notes: collections::BTreeMap::from([(
+                work,
+                vec![
+                    core::UserOption::new(
+                        core::UserOptionName::new("ticket").unwrap(),
+                        "ABC-12".into(),
+                    )
+                    .unwrap(),
+                ],
+            )]),
+        };
+        let directories = collections::BTreeMap::from([
+            (tmuxctl::PaneId(4), (false, "/src".to_owned())),
+            (tmuxctl::PaneId(5), (true, "/src/docs".to_owned())),
+            (tmuxctl::PaneId(6), (true, String::new())),
+            (tmuxctl::PaneId(7), (true, "/".to_owned())),
+        ]);
+        let record = build_record(&captured, &directories, 7, "1-0-2").unwrap();
+        assert_eq!(record.windows.len(), 2, "an unnamed window is not recorded");
+        let first = &record.windows[0];
+        assert_eq!(
+            (first.name.as_str(), first.width, first.height),
+            ("work", 80, 24)
+        );
+        assert!(
+            first
+                .layout
+                .as_deref()
+                .unwrap()
+                .ends_with("{40x24,0,0,0,39x24,41,0,1}")
+        );
+        assert_eq!(
+            first.panes,
+            [
+                saved::Pane {
+                    path: "/src".into(),
+                    active: false
+                },
+                saved::Pane {
+                    path: "/src/docs".into(),
+                    active: true
+                }
+            ]
+        );
+        assert_eq!(first.notes, [("@ticket".to_owned(), "ABC-12".to_owned())]);
+        assert_eq!(record.windows[1].layout, None);
+        assert_eq!(record.windows[1].panes[0].path, "");
+        assert_eq!(saved::parse(&record.render()).unwrap(), record);
+
+        // A pane that appeared between the view and the listing: try later.
+        let mut raced = directories.clone();
+        raced.insert(tmuxctl::PaneId(8), (false, "/".to_owned()));
+        assert!(build_record(&captured, &raced, 7, "1-0-2").is_none());
     }
 
     #[test]

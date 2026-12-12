@@ -11,6 +11,7 @@ pub mod input;
 pub mod inspect;
 pub mod reconnect;
 pub mod replay;
+pub mod saved;
 #[cfg(feature = "ssh")]
 pub mod session;
 #[cfg(feature = "ssh")]

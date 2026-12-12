@@ -94,9 +94,10 @@ Selecting a server follows one of three paths:
    no SSH operation is needed.
 2. If the managed tmux session exists, attach one control client and list its
    windows through that client.
-3. If it does not exist, show an empty list. Only an explicit **Create** action may
-   create the managed tmux session and its first window, after which Starcom
-   attaches normally.
+3. If it does not exist, show an empty list and what Starcom recorded on that
+   server. Only an explicit **Create** action may create the managed tmux
+   session and its first window, by default restoring the recorded windows
+   with it, after which Starcom attaches normally.
 
 Further **Create** actions issue `new-window` through the existing control client.
 Rename issues `rename-window`. Closing a Starcom tab removes only that local view;

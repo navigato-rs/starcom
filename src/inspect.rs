@@ -119,6 +119,13 @@ pub(crate) struct PaneMove {
     pub notifications: Vec<tmuxctl::Notification>,
 }
 
+#[cfg(feature = "gui")]
+pub(crate) struct PaneDirectories {
+    /// Active flag and working directory by pane.
+    pub panes: collections::BTreeMap<tmuxctl::PaneId, (bool, String)>,
+    pub notifications: Vec<tmuxctl::Notification>,
+}
+
 pub struct Inspector {
     channel: ssh::Channel,
     control: control::Control,
@@ -435,6 +442,89 @@ impl Inspector {
                 .map(|(_, event)| event)
                 .collect(),
         })
+    }
+
+    /// Every pane's working directory and whether it is its window's active
+    /// pane, for the saved-sessions record.
+    #[cfg(feature = "gui")]
+    pub(crate) fn pane_directories(&mut self) -> anyhow::Result<PaneDirectories> {
+        let (lines, notifications) = self.live_request(
+            "list-panes -s -F '#{pane_id}|#{pane_active}|#{q:pane_current_path}'\n",
+        )?;
+        anyhow::ensure!(lines.len() <= MAX_PANES, "too many panes");
+        let mut panes = collections::BTreeMap::new();
+        for line in &lines {
+            let fields = split_tmux_fields(line);
+            let [id, active, path] = fields.as_slice() else {
+                anyhow::bail!("invalid pane directory record");
+            };
+            let id = tmuxctl::PaneId(id.strip_prefix('%').context("invalid pane id")?.parse()?);
+            let active = match *active {
+                "0" => false,
+                "1" => true,
+                _ => anyhow::bail!("invalid active pane flag"),
+            };
+            // An empty path (a pane whose process tmux cannot inspect) is
+            // restored in the home directory.
+            let path = if path.is_empty() {
+                String::new()
+            } else {
+                unescape_tmux_argument(path)?
+            };
+            panes.insert(id, (active, path));
+        }
+        Ok(PaneDirectories {
+            panes,
+            notifications,
+        })
+    }
+
+    /// The fingerprint the last completed save left on the managed session.
+    #[cfg(feature = "gui")]
+    pub(crate) fn saved_mark(
+        &mut self,
+    ) -> anyhow::Result<(Option<String>, Vec<tmuxctl::Notification>)> {
+        let (lines, notifications) = self.live_request(command::Command::saved_mark().as_str())?;
+        let mark = match lines.as_slice() {
+            [] => None,
+            [mark] if mark.len() == 16 && mark.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                Some(mark.clone())
+            }
+            _ => anyhow::bail!("invalid saved-sessions mark"),
+        };
+        Ok((mark, notifications))
+    }
+
+    /// Start writing the saved-sessions record on the server. The write runs
+    /// in the background; [`Self::saved_mark`] later shows whether it landed.
+    #[cfg(feature = "gui")]
+    pub(crate) fn write_saved(
+        &mut self,
+        content: &str,
+        file: &str,
+        instance: &str,
+        mark: &str,
+    ) -> anyhow::Result<Vec<tmuxctl::Notification>> {
+        anyhow::ensure!(
+            content.len() <= crate::saved::MAX_BYTES,
+            "saved sessions exceed the size limit"
+        );
+        let prefix = self
+            .input_buffer_prefix
+            .as_ref()
+            .context("read-only attachment")?;
+        let buffer = format!("{prefix}-save");
+        let commands: Vec<_> =
+            command::Command::save_sessions(&buffer, content.as_bytes(), file, instance, mark)
+                .into_iter()
+                .map(|command| command.as_str().to_owned())
+                .collect();
+        let batch = self.request_batch(&commands)?;
+        Ok(batch
+            .notifications
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect())
     }
 
     #[cfg(feature = "gui")]

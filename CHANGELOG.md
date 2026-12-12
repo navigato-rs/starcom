@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Starcom records each server's sessions on that server, in
+  `~/.local/state/starcom/sessions`, 30 seconds after attaching and then every
+  5 minutes if anything changed: windows, pane layouts, working directories,
+  and notes. After a reboot or a stopped tmux, **Create** on the + screen (which
+  now says what is recorded) or a red tab's **Recreate** brings every recorded
+  session back. Programs are not restarted. The write uses the open control
+  connection, not a new SSH login.
 - Sunset is pinned to `navigato-rs/sunset` `17ea6221`. A hop's own ProxyJump
   is expanded into the chain. An unusable known-hosts path is treated as empty.
 - The app icon is a square tile. The chevrons are mitered with flat ends,

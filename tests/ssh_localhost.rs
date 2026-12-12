@@ -602,6 +602,7 @@ fn discovery_never_starts_a_server_and_creation_is_explicit() {
         absent.to_str(),
         &created,
         core::Size::new(90, 25).unwrap(),
+        sessions::Restore::Fresh,
     )
     .unwrap();
     assert!(absent.exists(), "creation did not start the server");

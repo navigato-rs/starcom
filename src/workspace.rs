@@ -2111,9 +2111,14 @@ impl Workspace {
                                     started
                                 } else {
                                     // The first window deliberately starts the managed
-                                    // session through a bounded one-shot connection.
-                                    tab.client
-                                        .create_session(connection, crate::core::Size::default())
+                                    // session through a bounded one-shot connection,
+                                    // with the windows recorded on the server unless
+                                    // the user unchecked that.
+                                    tab.client.create_session(
+                                        connection,
+                                        crate::core::Size::default(),
+                                        tab.ui.restore_choice(),
+                                    )
                                 }
                             }
                             ui::Action::RenameSession(name) => {

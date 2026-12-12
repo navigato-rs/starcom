@@ -89,7 +89,10 @@ reopening their named windows; this can be disabled in **Settings**. Startup
 uses the same SSH authentication and host-key checks as **Connect**, while the
 saved file holds destinations, never credentials.
 **Create** is the one action that may start a tmux server. Later creates use
-`new-window` on the existing control stream. The same host view lists other tmux
+`new-window` on the existing control stream. Starcom records each server's
+windows, panes, working directories, and notes on that server every five minutes;
+after a reboot or a stopped tmux, **Create** or a red tab's **Recreate** brings
+them all back (programs are not restarted). The same host view lists other tmux
 sessions in the same one-row-per-session list. Selecting one replaces
 **Connect** with explicit **Migrate** and **Terminate** actions; migration moves
 its windows into the managed session and connects to the first one. All

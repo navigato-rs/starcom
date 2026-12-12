@@ -1,6 +1,6 @@
 # Starcom plan and roadmap
 
-Updated: 2026-10-14.
+Updated: 2026-12-11.
 
 **Current status:** M0 through M3 are done for the tested configuration, and M4
 is partly done. M2's gate is signed off; M3 is complete: transport loss is classified apart
@@ -95,6 +95,7 @@ mode is the external frontend interface and works with the host's installed tmux
 | Third-party patches | Forks pinned by revision on `main` (Blade, Sunset). Never vendored, never unpinned. |
 | Saved state | Destinations, preferences, and last-used session name. Startup reconnects saved tabs using current SSH policy unless disabled. An unreadable file is a system dialog: clear it, or exit and leave it. |
 | Session creation | Only from an explicit action. No failure path may create a session or a server. |
+| Server record | Interactive attachments keep `~/.local/state/starcom/sessions` on each server (names, layouts, directories, notes; never terminal contents), written through the control channel. Only an explicit Create or Recreate replays it, and only when the managed session is gone. Programs are never restarted. |
 | Repository | One Rust 2024 package; normal root sources on `main`. |
 
 The following are correctness rules, not optional polish:
@@ -326,9 +327,14 @@ is carried as a pinned fork.
 - [x] Unify managed and non-managed discovery into a selectable vertical list;
   supersede stale host lookups, revalidate destructive termination, and attach
   to the first window after migration.
-- [ ] Add seven-day inactive-session suggestions after choosing whether Starcom
-  may maintain a durable state file on each server; stock tmux has no persistent
-  session journal to query after its server exits.
+- [x] Record each server's managed session on that server every 5 minutes when
+  it changed, and restore every recorded window with an explicit Create or
+  Recreate once the managed session is gone (reboot, stopped tmux). The save
+  script and the restore command list were run against tmux 3.8 by hand; the
+  SSH fixture does not cover them yet.
+- [ ] Add seven-day inactive-session suggestions. The per-server record above
+  is the durable state they need; stock tmux keeps no journal after its server
+  exits.
 - [ ] Cover multi-window output, replacement, disconnect, sizing, and ordinary
   tmux fallback in the isolated SSH fixture.
 
