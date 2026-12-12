@@ -182,15 +182,23 @@ impl Terminal {
     /// The real renderer should use model().renderable_content(), not this
     /// allocation-heavy diagnostic representation.
     pub fn screen_lines(&self) -> Vec<String> {
+        self.lines_from(0)
+    }
+
+    /// The rows on display: the live screen, or the history the local
+    /// viewport is scrolled to.
+    pub fn visible_lines(&self) -> Vec<String> {
+        self.lines_from(-(self.history_offset() as i32))
+    }
+
+    fn lines_from(&self, top: i32) -> Vec<String> {
         (0..self.size.rows())
             .map(|row| {
+                let row = top + row as i32;
                 self.model
                     .bounds_to_string(
-                        index::Point::new(index::Line(row as i32), index::Column(0)),
-                        index::Point::new(
-                            index::Line(row as i32),
-                            index::Column(self.size.columns() - 1),
-                        ),
+                        index::Point::new(index::Line(row), index::Column(0)),
+                        index::Point::new(index::Line(row), index::Column(self.size.columns() - 1)),
                     )
                     .trim_end_matches(&[' ', '\r', '\n'][..])
                     .to_owned()
@@ -806,6 +814,18 @@ mod tests {
         let mut terminal = Terminal::new(core::Size::new(20, 4).unwrap(), 0);
         terminal.feed(b"working\r\x1b[2K\x1b[32mdone\x1b[0m");
         assert_eq!(terminal.screen_lines()[0], "done");
+    }
+
+    #[test]
+    fn visible_lines_follow_the_scrolled_back_viewport() {
+        let mut terminal = Terminal::new(core::Size::new(20, 3).unwrap(), 50);
+        for line in 1..=10 {
+            terminal.feed(format!("line {line}\r\n").as_bytes());
+        }
+        assert_eq!(terminal.visible_lines(), terminal.screen_lines());
+        terminal.scroll_history(4);
+        assert_eq!(terminal.visible_lines(), ["line 5", "line 6", "line 7"]);
+        assert_eq!(terminal.screen_lines(), ["line 9", "line 10", ""]);
     }
 
     #[test]
