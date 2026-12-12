@@ -1444,6 +1444,10 @@ impl Workspace {
         }
         self.local_dirty = false;
         self.apply_renamed_session();
+        for tab in &mut self.tabs {
+            let state = tab.client.lock();
+            tab.ui.forget_foreign_ids(&state);
+        }
         self.apply_remote_window_names();
         let mut navigation = Action::None;
         let mut reorder = None;

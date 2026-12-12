@@ -1545,6 +1545,15 @@ pub(crate) struct Identity {
     pub created: u64,
 }
 
+#[cfg(feature = "gui")]
+impl Identity {
+    /// Opaque text naming this tmux server and session, saved beside window
+    /// ids because a window id means nothing outside the server that made it.
+    pub fn token(&self) -> String {
+        format!("{}-{}-{}", self.server, self.session.0, self.created)
+    }
+}
+
 #[cfg(test)]
 fn attach_command(session: &core::SessionName, socket: Option<&str>) -> anyhow::Result<String> {
     attach_command_with_access(session, socket, session::Access::ReadOnly)

@@ -226,6 +226,10 @@ pub(crate) struct State {
     pending: Option<Connection>,
     stopping: bool,
     pub generation: u64,
+    /// Which tmux server and session the published view came from (see
+    /// [`inspect::Identity::token`]). Window and pane ids are only meaningful
+    /// within it.
+    pub instance: Option<String>,
     /// Effective host-workspace policy for the current/pending attachment.
     connection: Option<Connection>,
     pub phase: Phase,
@@ -285,6 +289,7 @@ impl Default for State {
             pending: None,
             stopping: false,
             generation: 0,
+            instance: None,
             connection: None,
             phase: Phase::Idle,
             view: None,
@@ -1536,6 +1541,7 @@ fn watch(
             view.preserve_history_offsets(previous);
         }
         state.view = Some(view);
+        state.instance = Some(identity.token());
         state.access = connection.access;
         state.io_wake = Some(inspector.waker());
         state.generation += 1;

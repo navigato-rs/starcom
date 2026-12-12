@@ -113,6 +113,7 @@ impl Form {
             legacy: false,
             window: None,
             pane: None,
+            instance: String::new(),
             port: self.port,
             identity: self.identity.clone(),
             known_hosts: self.known_hosts.clone(),
@@ -411,6 +412,9 @@ pub struct DesktopUi {
     windows: collections::BTreeMap<tmuxctl::WindowId, layout::Node>,
     zoomed_windows: collections::BTreeSet<tmuxctl::WindowId>,
     window: Option<tmuxctl::WindowId>,
+    /// The tmux server and session `window` and `selected` were bound in
+    /// (desktop `State::instance`). Ids from any other instance are dropped.
+    window_instance: Option<String>,
     options_open: bool,
     /// Local chrome height reserved below the terminal. Added back when
     /// deriving tmux's client size so toggling metadata does not resize panes.
@@ -501,6 +505,7 @@ impl DesktopUi {
             windows: collections::BTreeMap::new(),
             zoomed_windows: collections::BTreeSet::new(),
             window: None,
+            window_instance: None,
             options_open: false,
             option_panel_height: 0.0,
             options_window: None,
@@ -554,6 +559,7 @@ impl DesktopUi {
     /// Restore a saved tab into this UI's form using current SSH policy.
     pub(crate) fn restore(&mut self, saved: store::Tab) {
         self.window = saved.window.map(tmuxctl::WindowId);
+        self.window_instance = (!saved.instance.is_empty()).then(|| saved.instance.clone());
         self.selected = saved.pane.map(tmuxctl::PaneId);
         self.focused = None;
         self.form = Form::restore(saved);
@@ -594,7 +600,29 @@ impl DesktopUi {
         let mut saved = self.form.saved();
         saved.window = self.window.map(|window| window.0);
         saved.pane = self.focused.or(self.selected).map(|pane| pane.0);
+        if saved.window.is_some() || saved.pane.is_some() {
+            saved.instance = self.window_instance.clone().unwrap_or_default();
+        }
         saved
+    }
+
+    /// Drop the window and pane ids when the attached tmux server or session
+    /// is not the one they were bound in. A restarted server numbers windows
+    /// from @0 again, so an old id can name an unrelated window; the tab
+    /// follows its unique name instead, as on a first attach. Called for every
+    /// tab, because hidden tabs are not rebuilt until shown and their names
+    /// still follow their window.
+    pub(crate) fn forget_foreign_ids(&mut self, state: &desktop::State) {
+        let Some(ref instance) = state.instance else {
+            return;
+        };
+        if self.window_instance.as_ref() == Some(instance) {
+            return;
+        }
+        self.window = None;
+        self.selected = None;
+        self.focused = None;
+        self.window_instance = None;
     }
 
     pub(crate) fn set_unavailable_sessions(&mut self, sessions: collections::BTreeSet<String>) {
@@ -1761,6 +1789,7 @@ impl DesktopUi {
         if self.generation == state.generation {
             return;
         }
+        self.forget_foreign_ids(state);
         let preferred = self.focused.or(self.selected);
         self.windows.clear();
         self.zoomed_windows.clear();
@@ -1817,6 +1846,7 @@ impl DesktopUi {
                         Some(format!("Cannot reconstruct the pane layout in window {id}"));
                 }
                 self.window = Some(id);
+                self.window_instance.clone_from(&state.instance);
             } else {
                 self.selected = None;
             }
@@ -3839,6 +3869,58 @@ mod tests {
             !second.window_available(&connected),
             "the remaining same-named window belongs to the other tab"
         );
+    }
+
+    #[test]
+    fn window_ids_are_trusted_only_in_the_tmux_instance_that_made_them() {
+        let restored = |window| {
+            let mut ui = DesktopUi::default();
+            ui.restore(store::Tab {
+                session: "build".into(),
+                window: Some(window),
+                pane: Some(window),
+                instance: "100-0-1".into(),
+                ..store::Tab::default()
+            });
+            ui.open_terminal();
+            ui
+        };
+        let attached = |instance: &str, windows: &[(u32, u32, &str)]| {
+            let mut state = desktop::State::default();
+            state.phase = desktop::Phase::Watching;
+            state.view = Some(named_windows(windows));
+            state.generation = 1;
+            state.instance = Some(instance.to_owned());
+            state
+        };
+
+        // The same server renamed the window while Starcom was away: the id wins.
+        let mut ui = restored(1);
+        ui.rebuild_layout(&attached("100-0-1", &[(1, 1, "release"), (2, 2, "build")]));
+        assert_eq!(ui.window, Some(tmuxctl::WindowId(1)));
+        assert_eq!(ui.saved().instance, "100-0-1");
+
+        // A restarted server reused @1 for another window: follow the name.
+        let mut ui = restored(1);
+        let restarted = attached("200-0-9", &[(1, 1, "api"), (2, 2, "build")]);
+        ui.rebuild_layout(&restarted);
+        assert_eq!(ui.window, Some(tmuxctl::WindowId(2)));
+        assert_eq!(ui.selected, Some(tmuxctl::PaneId(2)));
+        assert_eq!(ui.saved().instance, "200-0-9");
+
+        // A hidden tab is not rebuilt, but its stale id is dropped before the
+        // workspace renames tabs after their windows.
+        let mut hidden = restored(1);
+        hidden.forget_foreign_ids(&restarted);
+        assert_eq!(hidden.current_window(), None);
+        assert!(hidden.window_available(&restarted), "found by name");
+
+        // Recreate on a restarted server binds the new window by name even
+        // though the old id is still remembered and no create is pending.
+        let mut ui = restored(5);
+        ui.rebuild_layout(&attached("300-0-2", &[(0, 0, "build")]));
+        assert_eq!(ui.window, Some(tmuxctl::WindowId(0)));
+        assert!(ui.window_available(&attached("300-0-2", &[(0, 0, "build")])));
     }
 
     #[test]

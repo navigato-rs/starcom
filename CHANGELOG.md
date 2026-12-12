@@ -57,6 +57,10 @@
 - A reconnect attempt that fails before it attaches no longer treats a
   one-pane session as closed and removes its tab.
 - A long non-ASCII file name no longer crashes the upload progress label.
+- After the tmux server restarts, a tab follows its window name instead of a
+  saved window id, which the new server may have given to another window.
+  The saved workspace records which server and session its ids came from.
+  Recreate on a restarted server binds the new window.
 - Enter in the new-session field creates that window, the same as clicking
   **Create**.
 - Creating a session refuses a name that already exists on that server. Each
