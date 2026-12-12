@@ -1627,9 +1627,9 @@ fn watch(
                 .flatten()
         };
         if let Some((window, name, previous)) = rename {
-            // Once written, the command must never be replayed. Point any
-            // recovery at the optimistic name before attempting delivery.
-            connection.window = name.clone();
+            // Once written, the command is never replayed. Recovery
+            // reattaches to the managed session; the name the workspace
+            // persists is `state.connection`'s, updated below.
             let result =
                 inspector.rename_window(window, &name, &core::SessionName::new(previous.clone())?);
             match result {
@@ -1684,7 +1684,6 @@ fn watch(
                 }
                 Err(error) => {
                     let raced = error.to_string().contains("another tmux client");
-                    connection.window = core::SessionName::new(previous.clone())?;
                     let mut state = shared
                         .0
                         .lock()
