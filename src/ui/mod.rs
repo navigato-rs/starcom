@@ -1084,6 +1084,16 @@ impl DesktopUi {
         self.restore_focus = true;
     }
 
+    /// A dialog over the workspace owns the keyboard: the terminal gives up
+    /// focus, so Escape or Space meant for the dialog never reaches the
+    /// remote program.
+    pub(crate) fn yield_terminal_focus(&self, ctx: &egui::Context) {
+        if let Some(pane) = self.focused {
+            let id = terminal::focus_id(self.generation, pane);
+            ctx.memory_mut(|memory| memory.surrender_focus(id));
+        }
+    }
+
     pub fn refresh_profile(&mut self) {
         let destination = self.form.destination().to_owned();
         self.profile_source = destination.clone();
@@ -2252,8 +2262,9 @@ impl DesktopUi {
         let bottom_offset = 8.0 + self.option_panel_height;
         if show_status {
             let max_width = (main_rect.width() - 16.0).max(80.0);
+            // Above the terminal, below dialogs (Foreground).
             egui::Area::new(root.id().with("status-message"))
-                .order(egui::Order::Foreground)
+                .order(egui::Order::Middle)
                 .pivot(egui::Align2::LEFT_BOTTOM)
                 .fixed_pos(egui::pos2(
                     main_rect.left() + 8.0,

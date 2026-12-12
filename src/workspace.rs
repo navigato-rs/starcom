@@ -127,6 +127,9 @@ pub(crate) struct Workspace {
     font_size: u16,
     restore_tabs: bool,
     about: bool,
+    /// The dialog closed; the terminal takes the keyboard back once egui no
+    /// longer treats the layers below it as covered (one frame later).
+    refocus_after_dialog: bool,
     about_icon: Option<egui::TextureHandle>,
     /// Seconds this install has been open across launches. Updated on persist.
     open_secs: u64,
@@ -577,6 +580,7 @@ impl Workspace {
             font_size: store::DEFAULT_FONT_SIZE,
             restore_tabs: true,
             about: false,
+            refocus_after_dialog: false,
             about_icon: None,
             open_secs: 0,
             session_started: time::Instant::now(),
@@ -970,6 +974,7 @@ impl Workspace {
             });
         if close || response.should_close() {
             self.about = false;
+            self.refocus_after_dialog = true;
         }
         if store::clamp_fps(fps) != self.fps
             || idle.min(store::MAX_IDLE) != self.idle
@@ -1899,9 +1904,22 @@ impl Workspace {
                 .renaming
                 .as_ref()
                 .is_some_and(|rename| rename.id == tab.id);
+            if self.about {
+                tab.ui.yield_terminal_focus(root.ctx());
+            } else if self.refocus_after_dialog {
+                if root
+                    .ctx()
+                    .memory(|memory| memory.top_modal_layer().is_none())
+                {
+                    self.refocus_after_dialog = false;
+                    tab.ui.arm_focus_restore();
+                } else {
+                    root.ctx().request_repaint();
+                }
+            }
             let action = root
                 .push_id(tab.id, |root| {
-                    if renaming {
+                    if renaming || self.about {
                         tab.ui
                             .show_without_terminal_focus(root, &mut tab.client.lock())
                     } else {
@@ -2287,6 +2305,64 @@ mod tests {
         assert_eq!(rename_key_outcome(false, true, true), RenameKey::Cancel);
         assert_eq!(rename_key_outcome(false, false, true), RenameKey::Cancel);
         assert_eq!(rename_key_outcome(false, false, false), RenameKey::Keep);
+    }
+
+    #[test]
+    fn the_settings_dialog_keeps_keys_from_the_terminal() {
+        let mut workspace = Workspace::new(sync::Arc::new(|| {}), desktop::Startup::Demo).unwrap();
+        let ctx = egui::Context::default();
+        crate::window::configure(&ctx);
+        let screen = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 760.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let run = |workspace: &mut Workspace, events| {
+            let mut action = Action::None;
+            let _ = ctx.run_ui(screen(events), |root| {
+                action = workspace.show(root);
+            });
+            action
+        };
+        {
+            let mut state = workspace.tabs[0].client.lock();
+            state.phase = desktop::Phase::Watching;
+            state.access = crate::session::Access::Interactive;
+        }
+        run(&mut workspace, vec![]);
+        run(&mut workspace, vec![]);
+        assert!(workspace.tabs[0].ui.terminal_focused(&ctx));
+        let typed = run(&mut workspace, vec![egui::Event::Text("x".into())]);
+        assert!(
+            matches!(&typed, Action::Tab(_, inner) if matches!(**inner, ui::Action::Frame(_))),
+            "the focused terminal takes typing, or this test proves nothing"
+        );
+
+        workspace.about = true;
+        run(&mut workspace, vec![]);
+        assert!(!workspace.tabs[0].ui.terminal_focused(&ctx));
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let action = run(&mut workspace, vec![escape]);
+        assert!(
+            !matches!(&action, Action::Tab(_, inner) if matches!(**inner, ui::Action::Frame(_))),
+            "Escape closing the dialog reached the terminal"
+        );
+        assert!(!workspace.about, "Escape closes the dialog");
+        run(&mut workspace, vec![]);
+        run(&mut workspace, vec![]);
+        assert!(
+            workspace.tabs[0].ui.terminal_focused(&ctx),
+            "closing the dialog gives the keyboard back to the terminal"
+        );
     }
 
     #[test]
@@ -3536,6 +3612,7 @@ mod tests {
             font_size: store::DEFAULT_FONT_SIZE,
             restore_tabs: true,
             about: false,
+            refocus_after_dialog: false,
             about_icon: None,
             open_secs: 0,
             session_started: time::Instant::now(),

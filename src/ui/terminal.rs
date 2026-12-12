@@ -800,8 +800,9 @@ impl PaneUi {
                         .max(104.0)
                         .min((rect.width() - 8.0).max(24.0));
                     let bar_size = egui::vec2(bar_width, 44.0);
+                    // Above the terminal, below dialogs (Foreground).
                     egui::Area::new(id.with("chrome"))
-                        .order(egui::Order::Foreground)
+                        .order(egui::Order::Middle)
                         .pivot(egui::Align2::RIGHT_TOP)
                         .fixed_pos(egui::pos2(rect.max.x - 4.0, rect.min.y + 4.0))
                         .default_size(bar_size)

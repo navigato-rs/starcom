@@ -97,6 +97,10 @@
   snapshot also exceeded the 128-command queue and failed at 32 itself.
 - A failed save of the tab list (a full disk, say) is retried on the next
   change and at exit. It used to stop saving until restart.
+- The Settings dialog takes the keyboard from the terminal and gives it back
+  when it closes, and pane controls and status messages no longer draw over
+  it or take clicks through it. A reconnect while it was open refocused the
+  terminal, so Escape closing the dialog also reached the remote program.
 - On Wayland, copying files in a file manager no longer shows the drop
   overlay, and a clipboard change during a drag no longer replaces the
   dragged files. Clipboard offers were taken for drags.
