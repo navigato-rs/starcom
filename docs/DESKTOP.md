@@ -140,7 +140,10 @@ treated as a config blocker. Agent-held `sk-ssh-ed25519` is offered.
 
 **+** re-reads the file when it opens a connection, so a host added since
 startup is listed without a restart. **Reload config** re-reads it while the
-form is already open and applies it to every form. Unknown or changed host
+form is already open and applies it to every form. While the file cannot be
+read, no form resolves a destination: an empty config would connect directly,
+without its ProxyJump or policy. Saved tabs then start red with the error, and
+their **Reconnect** re-reads the file first. Unknown or changed host
 keys fail instead of being accepted automatically. See [SSH.md](SSH.md) for the
 exact trust and authentication policy.
 

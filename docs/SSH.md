@@ -28,7 +28,9 @@ is provided by the desktop client.
 ## SSH-config discovery
 
 The desktop loads the user's `~/.ssh/config` when the workspace starts, again
-when **+** opens a new connection, and on **Reload config**. Literal `Host`
+when **+** opens a new connection, on **Reload config**, and before a red tab
+reconnects while the file was unreadable. A file that cannot be read blocks
+every connection instead of falling back to an empty config. Literal `Host`
 names are shown as suggestions. Wildcard host blocks still provide defaults
 but are not listed as destinations.
 
