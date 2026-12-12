@@ -170,16 +170,6 @@ impl Terminal {
         self.size
     }
 
-    /// Grow or shrink the local grid to the pane's pixel allocation.
-    /// Does not change tmux; remote geometry is a separate, opt-in request.
-    pub fn resize(&mut self, size: core::Size) {
-        if size == self.size {
-            return;
-        }
-        self.model.resize(size);
-        self.size = size;
-    }
-
     pub fn model(&self) -> &term::Term<event::VoidListener> {
         &self.model
     }
@@ -856,16 +846,6 @@ mod tests {
         terminal.feed(b"\x1b[?1049l");
         assert!(!terminal.is_alternate_screen());
         assert_eq!(terminal.screen_lines()[0], "primary");
-    }
-
-    #[test]
-    fn local_resize_changes_the_grid() {
-        let mut terminal = Terminal::new(core::Size::new(4, 2).unwrap(), 0);
-        terminal.feed(b"abcdefgh");
-        assert_eq!(terminal.screen_lines(), ["abcd", "efgh"]);
-        terminal.resize(core::Size::new(8, 3).unwrap());
-        assert_eq!(terminal.size(), core::Size::new(8, 3).unwrap());
-        assert_eq!(terminal.screen_lines().len(), 3);
     }
 
     fn line_text(terminal: &Terminal, line: i32) -> String {
