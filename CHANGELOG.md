@@ -72,6 +72,9 @@
   change and at exit. It used to stop saving until restart.
 - Ctrl-Insert copies, matching Shift-Insert's paste. On Windows it used to
   send Ctrl-C to the program, interrupting it.
+- A high-resolution wheel scrolls a full-screen program smoothly. Fractional
+  line steps were rounded one at a time, so quarter lines never scrolled and
+  half lines scrolled a whole line.
 
 ## v0.3.1
 
