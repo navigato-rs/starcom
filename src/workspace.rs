@@ -1945,8 +1945,18 @@ impl Workspace {
             } else {
                 continue;
             };
+            let mut uploaded = paths.join(" ");
+            if uploaded.chars().count() > 200 {
+                uploaded = uploaded.chars().take(199).chain(['…']).collect();
+            }
             let steps = tab.ui.complete_upload(&tab.client.lock(), target, paths);
-            let _ = submit_frame(tab, steps, &mut || None);
+            // A full input queue or a reconnect must not lose the paths after
+            // "Uploaded" was announced: say where the files went instead.
+            if let Err(error) = submit_frame(tab, steps, &mut || None) {
+                tab.client.lock().error = Some(format!(
+                    "Uploaded to {uploaded}, but the paths were not pasted: {error}"
+                ));
+            }
         }
     }
 

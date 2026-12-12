@@ -97,6 +97,9 @@
   snapshot also exceeded the 128-command queue and failed at 32 itself.
 - A failed save of the tab list (a full disk, say) is retried on the next
   change and at exit. It used to stop saving until restart.
+- An upload that finishes while its session is in the background reports
+  where the files went if their paths cannot be pasted, instead of dropping
+  them after announcing "Uploaded".
 - Output arriving during a long drag-selection is no longer cut off after
   1 MiB, which left the pane wrong until its next refresh. Past that, the
   drag sees live output.
