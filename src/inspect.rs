@@ -133,6 +133,11 @@ pub struct Inspector {
     /// were not needed. A resync records them in its new view, so a window
     /// the user closed mid-resync is not mistaken for a missing one.
     closed_windows: collections::BTreeSet<tmuxctl::WindowId>,
+    /// A `%exit` read together with a transaction's final reply. The
+    /// transaction still succeeds; the next read reports the exit, so the
+    /// watcher sees tmux's orderly end instead of a bare EOF that looks like
+    /// transport loss and would be retried.
+    pending_exit: Option<Option<String>>,
     /// Round-trip of the last small control command. Not a probe.
     pub last_rtt: Option<time::Duration>,
 }
@@ -167,6 +172,7 @@ impl Inspector {
             pending_input: collections::VecDeque::new(),
             answered: false,
             closed_windows: collections::BTreeSet::new(),
+            pending_exit: None,
             last_rtt: None,
         })
     }
@@ -326,7 +332,15 @@ impl Inspector {
             if notes.is_empty() {
                 break;
             }
+            // Past tmux's exit the channel only ends, and reading on would
+            // turn that orderly end into a transport error that loses it.
+            let ended = notes
+                .iter()
+                .any(|note| matches!(note, tmuxctl::Notification::Exit(_)));
             out.extend(notes);
+            if ended {
+                break;
+            }
         }
         Ok(out)
     }
@@ -716,6 +730,11 @@ impl Inspector {
             wire.len() < 512 * 1024,
             "control transaction exceeds budget"
         );
+        // Same failure as an exit in the middle of a transaction; nothing is
+        // written to a client tmux has already ended.
+        if let Some(ref reason) = self.pending_exit {
+            anyhow::bail!("tmux attachment ended ({reason:?})");
+        }
         #[cfg(feature = "gui")]
         anyhow::ensure!(
             self.pending_input.is_empty(),
@@ -763,6 +782,7 @@ impl Inspector {
                             if reply_count <= 8 {
                                 self.last_rtt = Some(started.elapsed());
                             }
+                            self.pending_exit = Some(reason);
                             return Ok(batch);
                         }
                         // tmux reports a failed attach inside the control stream
@@ -844,6 +864,10 @@ impl Inspector {
         deadline: time::Instant,
         purpose: ReadPurpose,
     ) -> anyhow::Result<Option<(Vec<tmuxctl::Incoming>, usize)>> {
+        if let Some(reason) = self.pending_exit.take() {
+            let exit = tmuxctl::Notification::Exit(reason);
+            return Ok(Some((vec![tmuxctl::Incoming::Notification(exit)], 0)));
+        }
         let mut buffer = [0; 8192];
         loop {
             let woken = self.channel.take_wakeup();
@@ -1242,7 +1266,11 @@ impl Inspector {
         // One ordinary transaction has at most 32 actions plus `if-shell` and
         // its result marker. Keep a second bound below Control's hard cap so a
         // burst cannot monopolize the stream indefinitely.
-        self.pending_input.len() < 8 && self.control.pending_commands() <= 222
+        // Once tmux has ended the client, nothing more is written to it; the
+        // next poll reports the exit.
+        self.pending_input.len() < 8
+            && self.control.pending_commands() <= 222
+            && self.pending_exit.is_none()
     }
 
     /// Send ordinary key/byte input without waiting for earlier acknowledgments.

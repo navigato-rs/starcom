@@ -121,6 +121,9 @@
   command on the server.
 - Closing a session's last pane while its server was resynchronizing closes
   the tab, instead of turning it red as a missing window.
+- When a Starcom command ended the attached tmux session and tmux's exit
+  arrived together with the command's reply, the exit is reported instead of
+  being taken for a dropped connection and retried.
 
 ## v0.3.1
 
