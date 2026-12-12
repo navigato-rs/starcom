@@ -439,6 +439,9 @@ pub struct DesktopUi {
     creating: Option<String>,
     /// A non-managed tmux session selected for migration or termination.
     selected_other: Option<tmuxctl::SessionId>,
+    /// Recovery asked for while `~/.ssh/config` was unreadable; it runs after
+    /// the config is read again, if it loads.
+    recover_after_reload: Option<RecoverKind>,
     /// Migration selects its first managed window and connects on the next
     /// form frame through the ordinary attachment path.
     connect_after_migration: bool,
@@ -520,6 +523,7 @@ impl DesktopUi {
             create_name: String::new(),
             creating: None,
             selected_other: None,
+            recover_after_reload: None,
             connect_after_migration: false,
             upload: None,
             upload_progress: None,
@@ -569,7 +573,7 @@ impl DesktopUi {
         self.listed_destination = self.form.destination().to_owned();
         self.auto_list = false;
         self.screen = Screen::Connection;
-        if !self.profile_source.is_empty() {
+        if !self.profile_source.is_empty() && !self.block_without_config() {
             match self.config.resolve(&self.profile_source) {
                 Ok(profile) => self
                     .form
@@ -667,6 +671,11 @@ impl DesktopUi {
         self.listed_destination = self.form.destination().to_owned();
         self.form.session.clone_from(&name);
         self.creating = Some(name);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn form_connection(&self) -> anyhow::Result<desktop::Connection> {
+        self.form.connection()
     }
 
     #[cfg(test)]
@@ -851,6 +860,13 @@ impl DesktopUi {
     }
 
     fn queue_sidebar_recover(&mut self, kind: RecoverKind) {
+        if self.config_load_error.is_some() {
+            // Re-read ~/.ssh/config first; the next frame recovers only if
+            // it loads now.
+            self.sidebar_action = Some(Action::ReloadConfig);
+            self.recover_after_reload = Some(kind);
+            return;
+        }
         match self.form.connection() {
             Ok(connection) => {
                 self.notice = None;
@@ -1062,6 +1078,9 @@ impl DesktopUi {
         self.form.unsupported.clear();
         self.form.profile_error = None;
         self.form.jumps.clear();
+        if !destination.is_empty() && self.block_without_config() {
+            return;
+        }
         if destination.is_empty() {
             self.form.host.clear();
             self.form.identity_files.clear();
@@ -1080,6 +1099,18 @@ impl DesktopUi {
             }
         }
         self.refresh_route();
+    }
+
+    /// Refuse to resolve a destination while `~/.ssh/config` cannot be read.
+    /// An empty config would connect directly, without its ProxyJump, alias,
+    /// or policy, so the form stays blocked until the file loads.
+    fn block_without_config(&mut self) -> bool {
+        if self.config_load_error.is_none() {
+            return false;
+        }
+        self.form.profile_error =
+            Some("SSH config could not be read; Starcom will not connect without it".to_owned());
+        true
     }
 
     fn refresh_route(&mut self) {
@@ -2141,6 +2172,12 @@ impl DesktopUi {
         }
         // Navigation and terminal steps are separate results, so a button press
         // can never quietly consume the keystrokes collected in the same frame.
+        if let Some(kind) = self.recover_after_reload.take() {
+            match self.config_load_error {
+                None => self.queue_sidebar_recover(kind),
+                Some(ref error) => self.notice = Some(error.clone()),
+            }
+        }
         let mut action = self.sidebar_action.take().unwrap_or(Action::None);
         if self.creating.as_deref() == Some(self.session_name())
             && matches!(state.discovery, Some(desktop::Discovery::Created(ref name)) if name == self.session_name())
@@ -2220,8 +2257,13 @@ impl DesktopUi {
                             ui.add_space(8.0);
                             ui.colored_label(ui.visuals().error_fg_color, error);
                         }
-                        ui.add_space(8.0);
-                        ui.label("Waiting for the first terminal snapshot…");
+                        if matches!(
+                            state.phase,
+                            desktop::Phase::Connecting | desktop::Phase::Reconnecting
+                        ) {
+                            ui.add_space(8.0);
+                            ui.label("Waiting for the first terminal snapshot…");
+                        }
                     });
                     return;
                 }
@@ -3869,6 +3911,34 @@ mod tests {
             !second.window_available(&connected),
             "the remaining same-named window belongs to the other tab"
         );
+    }
+
+    #[test]
+    fn reconnect_rereads_an_unreadable_ssh_config_before_connecting() {
+        let mut ui = DesktopUi::with_config(
+            sync::Arc::new(ssh_config::Config::default()),
+            Some("Could not load SSH config: unterminated quote".into()),
+        );
+        ui.restore(store::Tab {
+            destination: "dev".into(),
+            host: "dev".into(),
+            user: "alice".into(),
+            session: "work".into(),
+            port: 22,
+            ..store::Tab::default()
+        });
+        assert!(ui.form.connection().is_err());
+        ui.queue_sidebar_recover(RecoverKind::Reconnect);
+        assert!(matches!(ui.sidebar_action, Some(Action::ReloadConfig)));
+        assert!(ui.recover_after_reload.is_some());
+
+        // The workspace reloaded a good config: the profile resolves again.
+        ui.config_load_error = None;
+        ui.refresh_profile();
+        ui.sidebar_action = None;
+        let kind = ui.recover_after_reload.take().unwrap();
+        ui.queue_sidebar_recover(kind);
+        assert!(matches!(ui.sidebar_action, Some(Action::Connect(_))));
     }
 
     #[test]

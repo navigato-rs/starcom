@@ -61,6 +61,10 @@
   saved window id, which the new server may have given to another window.
   The saved workspace records which server and session its ids came from.
   Recreate on a restarted server binds the new window.
+- When `~/.ssh/config` cannot be read at startup, saved tabs come back red
+  with that error instead of connecting without their ProxyJump, alias, and
+  policy. They stay in the saved workspace. Reconnect re-reads the config
+  and connects only once it loads.
 - Enter in the new-session field creates that window, the same as clicking
   **Create**.
 - Creating a session refuses a name that already exists on that server. Each

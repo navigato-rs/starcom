@@ -659,6 +659,24 @@ impl Workspace {
                 )?;
                 restored.label = label(&tab);
                 restored.ui.restore(tab);
+                if let Some(ref error) = self.config_error {
+                    // Without the SSH config there is no route, jump, or
+                    // policy to resolve, and connecting with defaults could
+                    // bypass a ProxyJump. Keep the tab, red and unconnected,
+                    // so the saved workspace still has it once the config
+                    // loads again.
+                    restored.ui.open_terminal();
+                    restored.client.disconnect();
+                    restored.client.lock().error = Some(format!(
+                        "{error}. Saved tabs were not reconnected; fix the file, then Reconnect."
+                    ));
+                    if saved_index == saved_active {
+                        self.active = self.tabs.len();
+                        active_restored = true;
+                    }
+                    self.tabs.push(restored);
+                    continue;
+                }
                 let result = restored.ui.resume().and_then(|connection| {
                     let key = connection.server_key();
                     if let Some(existing) = self
@@ -2941,6 +2959,93 @@ mod tests {
         assert_eq!(workspace.tabs[0].client.phase(), desktop::Phase::Demo);
         assert_eq!(workspace.tabs[1].client.phase(), desktop::Phase::Idle);
     }
+    #[test]
+    fn an_unreadable_ssh_config_keeps_saved_tabs_without_connecting() {
+        let directory = std::env::temp_dir().join(format!(
+            "starcom-config-error-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let file = directory.join("workspace.conf");
+        let tab = |destination: &str, session: &str| store::Tab {
+            destination: destination.into(),
+            host: destination.into(),
+            user: "alice".into(),
+            session: session.into(),
+            port: 22,
+            interactive: true,
+            reconnect: true,
+            ..store::Tab::default()
+        };
+        store::save(
+            &file,
+            &store::Workspace {
+                tabs: vec![tab("bastioned", "work"), tab("bastioned", "logs")],
+                active: 1,
+                restore_tabs: true,
+                fps: store::DEFAULT_FPS,
+                idle: store::DEFAULT_IDLE,
+                sidebar_width: store::DEFAULT_SIDEBAR_WIDTH,
+                font_size: store::DEFAULT_FONT_SIZE,
+                open_secs: 0,
+                effect: None,
+            },
+        )
+        .unwrap();
+
+        let mut workspace = idle_workspace(Some(file.clone()));
+        workspace.config_error = Some("Could not load SSH config: unterminated quote".into());
+        let mut resumed = 0;
+        assert!(
+            workspace
+                .restore_with(
+                    |_, _| dialog::BrokenStore::Exit,
+                    |_, _| {
+                        resumed += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(resumed, 0, "no saved tab connects without its SSH config");
+        assert_eq!(workspace.tabs.len(), 2);
+        assert_eq!(workspace.active, 1);
+        for tab in &workspace.tabs {
+            let state = tab.client.lock();
+            assert_eq!(
+                state.phase,
+                desktop::Phase::Disconnected,
+                "red, offering Reconnect"
+            );
+            assert!(
+                state
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains("unterminated quote")
+            );
+            drop(state);
+            assert!(
+                tab.ui.form_connection().is_err(),
+                "the form refuses to resolve a route without the config"
+            );
+        }
+        workspace.persist();
+        let reloaded = store::load(&file).unwrap().unwrap();
+        assert_eq!(reloaded.tabs.len(), 2, "the saved tabs survive");
+        assert_eq!(reloaded.tabs[1].session, "logs");
+    }
+
     #[test]
     fn saved_tabs_resume_their_saved_host_and_session_automatically() {
         let directory = std::env::temp_dir().join(format!(
