@@ -70,6 +70,8 @@
   64 KiB of stderr has accumulated.
 - A failed save of the tab list (a full disk, say) is retried on the next
   change and at exit. It used to stop saving until restart.
+- Ctrl-Insert copies, matching Shift-Insert's paste. On Windows it used to
+  send Ctrl-C to the program, interrupting it.
 
 ## v0.3.1
 
