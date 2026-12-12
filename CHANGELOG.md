@@ -64,6 +64,10 @@
   command by its exit status. A failure after some output is no longer taken
   for success, and a login script's stderr warning no longer fails a command
   that worked.
+- A dropped connection is retried even when a login script once printed
+  tmux's "no server running" to stderr. Only stderr since the last completed
+  command now explains a failure, and a long session no longer fails once
+  64 KiB of stderr has accumulated.
 
 ## v0.3.1
 
