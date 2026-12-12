@@ -840,20 +840,15 @@ impl PaneUi {
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             // Right-to-left insertion keeps the visible order
-                                            // as size, A, K, M beneath the pane controls.
+                                            // as size, A, M beneath the pane controls. Keys
+                                            // need no letter: the bar only shows on the
+                                            // pane that takes them.
                                             mode_letter(
                                                 ui,
                                                 'M',
                                                 mouse,
                                                 "App enabled mouse reporting: wheel and clicks go to it.",
                                                 "App did not enable mouse: wheel is local history, drags select.",
-                                            );
-                                            mode_letter(
-                                                ui,
-                                                'K',
-                                                controls,
-                                                "Keys go to this pane.",
-                                                "This pane is not taking keys.",
                                             );
                                             mode_letter(
                                                 ui,
@@ -884,11 +879,12 @@ impl PaneUi {
     }
 }
 
+/// Neither state is a fault, so off is grey rather than red.
 fn mode_letter(ui: &mut egui::Ui, letter: char, on: bool, on_tip: &str, off_tip: &str) {
     let color = if on {
         egui::Color32::from_rgb(72, 196, 112)
     } else {
-        egui::Color32::from_rgb(220, 88, 88)
+        ui.visuals().weak_text_color()
     };
     ui.label(
         egui::RichText::new(letter.to_string())
