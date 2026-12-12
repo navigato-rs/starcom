@@ -368,6 +368,19 @@ pub struct View {
     /// do not bump this until ESU or timeout, so a torn erase is never painted.
     display_seq: u64,
     window_display_seq: collections::BTreeMap<tmuxctl::WindowId, u64>,
+    /// Bumped only when pane output changes a window's model. Layout changes,
+    /// resynchronization, and redraws Starcom caused by resizing repaint the
+    /// window without counting as activity in it.
+    output_seq: u64,
+    window_output_seq: collections::BTreeMap<tmuxctl::WindowId, u64>,
+}
+
+/// Whether applied output is news from the remote program or its answer to a
+/// resize Starcom just made.
+#[derive(Clone, Copy, PartialEq)]
+enum Activity {
+    Output,
+    Redraw,
 }
 
 /// `%exit` carries no reason on older servers; the distinction matters, so an
@@ -422,7 +435,8 @@ impl View {
                 "duplicate pane"
             );
         }
-        let window_display_seq = windows.keys().map(|window| (*window, 0)).collect();
+        let window_display_seq: collections::BTreeMap<_, _> =
+            windows.keys().map(|window| (*window, 0)).collect();
         Ok(Self {
             session,
             windows,
@@ -433,7 +447,9 @@ impl View {
             closed_windows: collections::BTreeSet::new(),
             session_closed: false,
             display_seq: 0,
+            window_output_seq: window_display_seq.clone(),
             window_display_seq,
+            output_seq: 0,
         })
     }
 
@@ -507,6 +523,23 @@ impl View {
         }
     }
 
+    /// The window's pane output changed what it shows.
+    pub(crate) fn output_seq(&self) -> u64 {
+        self.output_seq
+    }
+
+    pub(crate) fn window_output_seq(&self, window: tmuxctl::WindowId) -> u64 {
+        self.window_output_seq.get(&window).copied().unwrap_or(0)
+    }
+
+    fn note_output(&mut self, window: tmuxctl::WindowId) {
+        self.bump_window(window);
+        self.output_seq = self.output_seq.wrapping_add(1);
+        if let Some(seq) = self.window_output_seq.get_mut(&window) {
+            *seq = seq.wrapping_add(1);
+        }
+    }
+
     fn bump_all(&mut self) {
         self.display_seq = self.display_seq.wrapping_add(1);
         for seq in self.window_display_seq.values_mut() {
@@ -538,7 +571,7 @@ impl View {
             }
         }
         for window in &changed {
-            self.bump_window(*window);
+            self.note_output(*window);
         }
         !changed.is_empty()
     }
@@ -582,11 +615,28 @@ impl View {
                 *seq = previous.wrapping_add(*seq);
             }
         }
+        self.output_seq = previous.output_seq.wrapping_add(self.output_seq);
+        for (window, seq) in &mut self.window_output_seq {
+            if let Some(previous) = previous.window_output_seq.get(window) {
+                *seq = previous.wrapping_add(*seq);
+            }
+        }
         self.closed_windows
             .extend(previous.closed_windows.iter().copied());
     }
 
     pub fn apply(&mut self, notification: tmuxctl::Notification) {
+        self.apply_as(notification, Activity::Output);
+    }
+
+    /// Apply notifications drained right after Starcom resized the client or
+    /// a pane. The SIGWINCH redraw repaints the window, but the program did
+    /// not say anything new, so the window's activity clock stays.
+    pub(crate) fn apply_redraw(&mut self, notification: tmuxctl::Notification) {
+        self.apply_as(notification, Activity::Redraw);
+    }
+
+    fn apply_as(&mut self, notification: tmuxctl::Notification, activity: Activity) {
         // A detach must remain observable even if a preceding layout change
         // already invalidated the models in this same network read.
         if let tmuxctl::Notification::Exit(ref reason) = notification {
@@ -625,8 +675,10 @@ impl View {
                         None
                     }
                 };
-                if let Some(window) = changed {
-                    self.bump_window(window);
+                match (changed, activity) {
+                    (Some(window), Activity::Output) => self.note_output(window),
+                    (Some(window), Activity::Redraw) => self.bump_window(window),
+                    (None, _) => {}
                 }
             }
             tmuxctl::Notification::Exit(_) => self.disconnect(),
@@ -1063,6 +1115,44 @@ mod tests {
             view.window_display_seq(tmuxctl::WindowId(2)),
             work,
             "closing one window leaves the other window's activity alone"
+        );
+    }
+
+    #[test]
+    fn only_pane_output_counts_as_window_activity() {
+        let pane = Pane::restore(state(12, 3), &lines(&["", "", ""]), &[], &[], 0).unwrap();
+        let mut view = View::new(tmuxctl::SessionId(0), vec![pane]).unwrap();
+        let window = tmuxctl::WindowId(2);
+
+        view.apply(tmuxctl::Notification::Output {
+            pane: tmuxctl::PaneId(1),
+            bytes: b"news".to_vec(),
+        });
+        assert_eq!(view.window_output_seq(window), 1);
+        assert_eq!(view.window_display_seq(window), 1);
+
+        view.apply_redraw(tmuxctl::Notification::Output {
+            pane: tmuxctl::PaneId(1),
+            bytes: b"\x1b[Hredrawn".to_vec(),
+        });
+        assert_eq!(
+            view.window_output_seq(window),
+            1,
+            "a redraw after Starcom's own resize is not news"
+        );
+        assert_eq!(view.window_display_seq(window), 2, "but it repaints");
+
+        view.invalidate();
+        assert_eq!(view.window_output_seq(window), 1, "a resync is not news");
+        assert_eq!(view.window_display_seq(window), 3);
+
+        let pane = Pane::restore(state(12, 3), &lines(&["", "", ""]), &[], &[], 0).unwrap();
+        let mut replacement = View::new(tmuxctl::SessionId(0), vec![pane]).unwrap();
+        replacement.preserve_history_offsets(&view);
+        assert_eq!(
+            replacement.window_output_seq(window),
+            1,
+            "a rebuilt view continues the same activity count"
         );
     }
 

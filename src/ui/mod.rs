@@ -1010,6 +1010,16 @@ impl DesktopUi {
             )
     }
 
+    /// Like [`Self::display_seq`], but moved only by pane output.
+    pub(crate) fn output_seq(&self, view: &snapshot::View) -> u64 {
+        self.window
+            .or_else(|| view.window_named(self.session_name()))
+            .map_or_else(
+                || view.output_seq(),
+                |window| view.window_output_seq(window),
+            )
+    }
+
     pub(crate) fn set_session_name(&mut self, name: String) {
         self.form.session = name;
     }
@@ -2673,10 +2683,10 @@ impl DesktopUi {
 }
 
 fn upload_label(name: &str, done: u64, total: u64) -> String {
-    let short = if name.len() > 24 {
-        format!("…{}", &name[name.len() - 23..])
-    } else {
-        name.to_owned()
+    // Count characters, not bytes: a local file name can be any UTF-8.
+    let short = match name.char_indices().rev().nth(22) {
+        Some((start, _)) if name.chars().count() > 24 => format!("…{}", &name[start..]),
+        _ => name.to_owned(),
     };
     if total >= 1024 * 1024 {
         format!(
@@ -3081,14 +3091,9 @@ fn paint_notes_glyph(
     let count_text = if open { None } else { notes_count_text(count) };
     let left = page.left() + 2.5;
     let right = page.right() - 2.5;
-    let lines: &[f32] = if count_text.is_some() {
-        &[0.30, 0.50]
-    } else {
-        &[0.30, 0.50, 0.70]
-    };
-    for (index, fraction) in lines.iter().enumerate() {
+    for (index, fraction) in [0.30, 0.50, 0.70].into_iter().enumerate() {
         let y = page.top() + page.height() * fraction;
-        let end = if count_text.is_none() && index == 2 {
+        let end = if index == 2 {
             left + (right - left) * 0.62
         } else {
             right
@@ -3098,22 +3103,27 @@ fn paint_notes_glyph(
     let Some(text) = count_text else {
         return;
     };
-    let size = if text.len() == 1 { 8.0 } else { 6.5 };
-    let galley = egui::WidgetText::from(egui::RichText::new(text).size(size).color(ink))
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            16.0,
-            egui::TextStyle::Small,
-        );
-    painter.galley(
-        egui::pos2(
-            page.right() - 1.2 - galley.size().x,
-            page.bottom() - 0.6 - galley.size().y,
-        ),
-        galley,
-        ink,
+    // A solid badge on the page's corner, dark digits on the accent color,
+    // ringed with the panel color so it stands apart from the outline.
+    let font = egui::FontId::proportional(10.0);
+    let digits = egui::Color32::from_rgb(12, 18, 28);
+    let galley = painter.layout_no_wrap(text, font, digits);
+    let height = 11.0_f32;
+    let width = (galley.size().x + 5.0).max(height);
+    // Centered on the page's corner, pulled left only as far as two digits
+    // need to stay inside the button.
+    let center_x = (page.right() + 0.5).min(rect.right() - 0.5 - width / 2.0);
+    let badge = egui::Rect::from_center_size(
+        egui::pos2(center_x, page.top() + 1.5),
+        egui::vec2(width, height),
     );
+    painter.rect_filled(
+        badge.expand(1.5),
+        height / 2.0 + 1.5,
+        ui.visuals().panel_fill,
+    );
+    painter.rect_filled(badge, height / 2.0, ink);
+    painter.galley(badge.center() - galley.size() / 2.0, galley, digits);
 }
 
 fn notes_count_text(count: usize) -> Option<String> {
@@ -3379,6 +3389,17 @@ mod tests {
     /// `~/.ssh/<file>` after `expand_path`, including Windows separators.
     fn test_config(text: &str) -> ssh_config::Config {
         ssh_config::Config::parse(text, path::Path::new("/home/test")).unwrap()
+    }
+
+    #[test]
+    fn upload_label_shortens_any_utf8_name_by_characters() {
+        let name = "отчёт_о_производительности_за_ноябрь.png";
+        let label = upload_label(name, 0, 10);
+        let short = label.split("  ").next().unwrap();
+        assert!(short.starts_with('…'));
+        assert_eq!(short.chars().count(), 24);
+        assert!(name.ends_with(&short['…'.len_utf8()..]));
+        assert!(upload_label("short.png", 0, 10).starts_with("short.png"));
     }
 
     #[test]

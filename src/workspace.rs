@@ -43,10 +43,55 @@ struct Tab {
     client: sync::Arc<desktop::Client>,
     server: Option<desktop::ServerKey>,
     ui: ui::DesktopUi,
-    last_seq: u64,
+    last_seen: Seen,
     last_output: time::Instant,
-    last_phase: desktop::Phase,
     last_revision: u64,
+}
+
+/// A tab's worker state as the workspace last sampled it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Seen {
+    phase: desktop::Phase,
+    /// Anything that repaints the tab's window.
+    display: u64,
+    /// Pane output only.
+    output: u64,
+    /// Bumped by every attach and resynchronization.
+    generation: u64,
+}
+
+impl Seen {
+    const NOTHING: Self = Self {
+        phase: desktop::Phase::Idle,
+        display: 0,
+        output: 0,
+        generation: 0,
+    };
+
+    fn of(tab: &Tab, state: &desktop::State) -> Self {
+        let (display, output) = state.view.as_ref().map_or((0, 0), |view| {
+            (tab.ui.display_seq(view), tab.ui.output_seq(view))
+        });
+        Self {
+            phase: logical_phase(tab, state),
+            display,
+            output,
+            generation: state.generation,
+        }
+    }
+
+    /// Both samples are live views of one attachment.
+    fn same_live_view(self, before: Self) -> bool {
+        self.generation == before.generation && live_phase(self.phase) && live_phase(before.phase)
+    }
+
+    /// The remote program printed something since `before`. Reattaching,
+    /// resynchronizing, and resizing rebuild or redraw the window without
+    /// moving its quiet-row clock, even when several phases pass between
+    /// two samples.
+    fn fresh_output(self, before: Self) -> bool {
+        self.output != before.output && self.same_live_view(before)
+    }
 }
 
 pub(crate) enum Action {
@@ -238,9 +283,8 @@ fn spawn_tab(
         client: sync::Arc::new(desktop::Client::new(wake)?),
         server: None,
         ui: ui::DesktopUi::with_config(config, config_load_error),
-        last_seq: 0,
+        last_seen: Seen::NOTHING,
         last_output: time::Instant::now(),
-        last_phase: desktop::Phase::Idle,
         last_revision: 0,
     })
 }
@@ -741,21 +785,14 @@ impl Workspace {
             if revision == tab.last_revision {
                 continue;
             }
-            let phase = state.phase;
-            let seq = state
-                .view
-                .as_ref()
-                .map(|view| tab.ui.display_seq(view))
-                .unwrap_or(0);
+            let seen = Seen::of(tab, &state);
             drop(state);
 
-            let phase_changed = phase != tab.last_phase;
-            let display_changed = seq != tab.last_seq;
-            // Reconnect and resync change the phase. Only output while the
-            // session stays live moves its quiet-row clock.
-            let fresh_output = display_changed && live_phase(phase) && live_phase(tab.last_phase);
+            let before = tab.last_seen;
+            let phase_changed = seen.phase != before.phase;
+            let fresh_output = seen.fresh_output(before);
             let was_quiet = self.idle > 0
-                && live_phase(tab.last_phase)
+                && live_phase(before.phase)
                 && now.saturating_duration_since(tab.last_output)
                     >= time::Duration::from_secs(u64::from(self.idle));
             let visible = !self.composer_open && index == self.active;
@@ -763,15 +800,12 @@ impl Workspace {
             if visible || row_changed {
                 repaint = true;
             }
-            if visible && fresh_output {
+            if visible && seen.display != before.display && seen.same_live_view(before) {
                 echo = true;
             }
             if !visible {
                 tab.last_revision = revision;
-                if phase_changed || display_changed {
-                    tab.last_phase = phase;
-                    tab.last_seq = seq;
-                }
+                tab.last_seen = seen;
                 if fresh_output {
                     tab.last_output = now;
                 }
@@ -1482,20 +1516,12 @@ impl Workspace {
                 let now = time::Instant::now();
                 for tab in &mut self.tabs {
                     let state = tab.client.lock();
-                    let phase = logical_phase(tab, &state);
-                    let seq = state
-                        .view
-                        .as_ref()
-                        .map(|view| tab.ui.display_seq(view))
-                        .unwrap_or(0);
+                    let seen = Seen::of(tab, &state);
                     drop(state);
-                    if seq != tab.last_seq && live_phase(phase) && live_phase(tab.last_phase) {
+                    if seen.fresh_output(tab.last_seen) {
                         tab.last_output = now;
                     }
-                    if seq != tab.last_seq || phase != tab.last_phase {
-                        tab.last_seq = seq;
-                        tab.last_phase = phase;
-                    }
+                    tab.last_seen = seen;
                 }
 
                 let add = new_session_button(ui, self.composer_open)
@@ -2152,6 +2178,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections;
 
     fn test_server(host: &str) -> desktop::ServerKey {
         desktop::Connection {
@@ -2332,6 +2359,133 @@ mod tests {
             "a layout rebuild is not a yellow reconnect"
         );
         assert!(!busy_phase(desktop::Phase::Resynchronizing));
+    }
+
+    #[test]
+    fn only_output_within_one_live_view_is_fresh() {
+        let live = Seen {
+            phase: desktop::Phase::Watching,
+            display: 4,
+            output: 2,
+            generation: 7,
+        };
+        let printed = Seen {
+            display: 5,
+            output: 3,
+            ..live
+        };
+        assert!(printed.fresh_output(live));
+        let repainted = Seen { display: 5, ..live };
+        assert!(
+            !repainted.fresh_output(live),
+            "a resize or layout repaint is not output"
+        );
+        let reattached = Seen {
+            generation: 8,
+            ..printed
+        };
+        assert!(
+            !reattached.fresh_output(live),
+            "a reattach between two samples is not output, even when both are Watching"
+        );
+        let reconnecting = Seen {
+            phase: desktop::Phase::Reconnecting,
+            ..live
+        };
+        assert!(!printed.fresh_output(reconnecting));
+    }
+
+    #[test]
+    fn a_reattach_leaves_a_quiet_tab_quiet() {
+        let mut workspace = Workspace::new(sync::Arc::new(|| {}), desktop::Startup::Demo).unwrap();
+        workspace.push_idle_tab().unwrap();
+        workspace.active = 0;
+        workspace.tabs[1].ui.set_session_name("build".to_owned());
+        let window = tmuxctl::WindowId(2);
+        let view = || {
+            let state = crate::snapshot::State::parse(
+                "%1|@2|12|3|0|0|0|0|0|0|2000|||0|2|1|0|0|0|1|0|0|0|0|0|1|",
+            )
+            .unwrap();
+            let pane = crate::snapshot::Pane::restore(
+                state,
+                &[String::new(), String::new(), String::new()],
+                &[],
+                &[],
+                0,
+            )
+            .unwrap();
+            crate::snapshot::View::new_named(
+                tmuxctl::SessionId(0),
+                vec![pane],
+                collections::BTreeMap::from([(window, "build".to_owned())]),
+            )
+            .unwrap()
+        };
+        let output = |bytes: &[u8]| tmuxctl::Notification::Output {
+            pane: tmuxctl::PaneId(1),
+            bytes: bytes.to_vec(),
+        };
+        {
+            let mut state = workspace.tabs[1].client.lock();
+            state.phase = desktop::Phase::Watching;
+            state.view = Some(view());
+            state.generation = 1;
+        }
+        paint(&mut workspace);
+        let quiet_since = time::Instant::now() - time::Duration::from_secs(3600);
+        workspace.tabs[1].last_output = quiet_since;
+
+        // Reattach: Reconnecting and Connecting both pass between two frames,
+        // and the rebuilt view saw a byte while attaching.
+        {
+            let mut state = workspace.tabs[1].client.lock();
+            let previous = state.view.take().unwrap();
+            let mut rebuilt = view();
+            rebuilt.apply(output(b"$ "));
+            rebuilt.preserve_history_offsets(&previous);
+            state.view = Some(rebuilt);
+            state.generation = 2;
+        }
+        paint(&mut workspace);
+        assert_eq!(workspace.tabs[1].last_output, quiet_since);
+
+        // The client size reported after the reattach redraws and resyncs.
+        {
+            let mut state = workspace.tabs[1].client.lock();
+            let view = state.view.as_mut().unwrap();
+            view.apply_redraw(output(b"\x1b[H$ "));
+            view.invalidate();
+            state.phase = desktop::Phase::Resynchronizing;
+        }
+        paint(&mut workspace);
+        {
+            let mut state = workspace.tabs[1].client.lock();
+            let previous = state.view.take().unwrap();
+            let mut rebuilt = view();
+            rebuilt.preserve_history_offsets(&previous);
+            state.view = Some(rebuilt);
+            state.generation = 3;
+            state.phase = desktop::Phase::Watching;
+        }
+        paint(&mut workspace);
+        assert_eq!(
+            workspace.tabs[1].last_output, quiet_since,
+            "reattaching and resizing leave the quiet color where it was"
+        );
+
+        workspace.tabs[1]
+            .client
+            .lock()
+            .view
+            .as_mut()
+            .unwrap()
+            .apply(output(b"done"));
+        paint(&mut workspace);
+        assert!(
+            workspace.tabs[1].last_output > quiet_since,
+            "new output from the remote program turns the row green"
+        );
     }
 
     #[test]

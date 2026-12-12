@@ -75,11 +75,21 @@ fn scroll_origin(history: usize, display_offset: usize, row_height: f32, frac: f
     history.saturating_sub(display_offset) as f32 * row_height + frac
 }
 
-/// Offset that shows the last `view_height` of the buffer. The content height
-/// itself is past the last row; show_rows uses the offset before egui clamps,
-/// so that paints into empty space (blank panes with a sliver of the prompt).
+/// Offset that shows the last `view_height` of the buffer, rounded up to a
+/// whole row so the top row is never cut in half. That matters when local
+/// chrome (the notes editor) makes the pane shorter than tmux's screen: the
+/// hidden part is whole rows, and the leftover sliver is blank space under
+/// the last row. show_rows uses the offset before egui clamps, so the offset
+/// may pass the clamp by less than one row; never by the whole content height
+/// (that painted blank panes with a sliver of the prompt).
 fn tip_origin(total_rows: usize, row_height: f32, view_height: f32) -> f32 {
-    (total_rows as f32 * row_height - view_height).max(0.0)
+    let overflow = (total_rows as f32 * row_height - view_height).max(0.0);
+    if row_height <= 0.0 {
+        return overflow;
+    }
+    // The small tolerance keeps float error from hiding one more row when the
+    // view is an exact number of rows.
+    (overflow / row_height - 0.01).ceil().max(0.0) * row_height
 }
 
 struct HistoryViewport {
@@ -1274,6 +1284,18 @@ mod tests {
     fn tip_origin_is_the_last_viewport_not_past_the_end() {
         assert!((tip_origin(100, 20.0, 800.0) - 1200.0).abs() < 0.01);
         assert_eq!(tip_origin(10, 20.0, 800.0), 0.0);
+    }
+
+    #[test]
+    fn tip_origin_never_cuts_the_top_row() {
+        // The notes editor leaves 790 px for a screen of 40 rows: one row
+        // and a half would be cut at the top. Hide two whole rows instead.
+        assert!((tip_origin(40, 20.0, 770.0) - 40.0).abs() < 0.01);
+        assert!((tip_origin(100, 20.0, 790.0) - 1220.0).abs() < 0.01);
+        assert!(
+            (tip_origin(100, 17.3, 865.0) - 865.0).abs() < 0.01,
+            "an exact fit stays exact despite float error"
+        );
     }
 
     #[test]

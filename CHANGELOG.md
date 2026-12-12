@@ -20,12 +20,18 @@
   a braced filename such as `realtime_pct_comparison.{png,svg}`.
 - A click copies an `http(s)` URL that wraps after `?` or before a Grok
   message clock, joining the continuation on the next indented row.
+- A wrapped link in a Markdown list stops before the next bullet, so a URL
+  that ends near the margin of a narrow pane no longer copies with a
+  trailing `-`.
+- A click copies a link that stops on `/` beside a sidebar, such as
+  OpenCode's cost panel, joining the path on the next row. A table row keeps
+  each cell to itself.
 - An in-flight file drop keeps uploading after you switch sessions. Cancel
   or closing that session stops it.
 - The sidebar footer is one row of icon buttons for refresh activity,
   Settings, Notes, and Leave. Recreate and Reconnect reuse the refresh slot.
-  Notes inverts while the editor is open and shows the note count on the
-  collapsed icon. The buttons stretch across the footer and lighten on hover.
+  Notes inverts while the editor is open and shows the note count as a solid
+  badge on the collapsed icon. The buttons stretch across the footer and lighten on hover.
 - Settings chooses a screen effect: None, Wave, Matrix, or Retro. Wave,
   Matrix, and Retro paint at 60 Hz. Wave bends light around the pointer; a
   red or green line stays that color, and white light fringes. Matrix is a
@@ -41,8 +47,16 @@
   oldest quiet tab, on a log scale. Five quiet days and ten sit close
   together when a much newer tab is also quiet.
 - Adding a session leaves the other sessions on that server at their
-  current age. An automatic reconnect leaves each session's quiet color
-  where it was.
+  current age. Only output from the remote program turns a row green: an
+  automatic reconnect, a resynchronization, and the redraw after a resize
+  leave each session's quiet color where it was.
+- With Notes open, the terminal hides whole rows above the screen instead of
+  cutting its top row in half.
+- A pane line that reads `%end` or `%error: …` no longer breaks the control
+  stream when tmux sends that pane's history.
+- A reconnect attempt that fails before it attaches no longer treats a
+  one-pane session as closed and removes its tab.
+- A long non-ASCII file name no longer crashes the upload progress label.
 - Enter in the new-session field creates that window, the same as clicking
   **Create**.
 - Creating a session refuses a name that already exists on that server. Each

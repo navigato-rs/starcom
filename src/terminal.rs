@@ -9,10 +9,26 @@ const MAX_HELD_OUTPUT: usize = 1024 * 1024;
 /// affordance. Longer runs are underlined content, not a hidden link.
 const MAX_AFFORDANCE_CELLS: usize = 40;
 
+/// Spaces between a link and text to its right that mark a separate column,
+/// such as a sidebar printed beside a transcript. Three keeps a sentence's
+/// double space from counting.
+const COLUMN_GAP: usize = 3;
+
 #[derive(Clone, Copy)]
 enum HardWrapTarget {
     Cell,
     SameLineAffordance,
+}
+
+/// What may follow a link on its row while the link still reaches the end of
+/// its column.
+#[derive(Clone, Copy, PartialEq)]
+enum LinkTail {
+    /// Trailing spaces, or a right-aligned message clock.
+    Padding,
+    /// Also a wide gap before another column's text, when the link stops on
+    /// an unfinished marker such as `/`.
+    PaddingOrColumn,
 }
 
 impl grid::Dimensions for core::Size {
@@ -314,7 +330,13 @@ impl Terminal {
                     break;
                 };
                 let url_start = search + relative;
-                let Some((first, reaches_end)) = url_line_piece(&line[url_start..]) else {
+                // A row laid out as a table keeps each cell to itself.
+                let tail = if has_column_gap(line[..url_start].trim_start()) {
+                    LinkTail::Padding
+                } else {
+                    LinkTail::PaddingOrColumn
+                };
+                let Some((first, reaches_end)) = url_line_piece(&line[url_start..], tail) else {
                     search = url_start.saturating_add(1);
                     continue;
                 };
@@ -326,6 +348,7 @@ impl Terminal {
                 let mut groups = 1;
                 let mut row = self.logical_line_end(start, bottom);
                 let mut continues = reaches_end && self.url_may_continue(first, line);
+                let mut continuation_indent = None;
 
                 while continues && row < bottom && groups < MAX_GROUPS {
                     let next = row + 1;
@@ -341,8 +364,15 @@ impl Terminal {
                         break;
                     }
                     let indent_columns = next_gutter + next_line[..indent_bytes].chars().count();
+                    // A row that steps back out of the continuation's indent,
+                    // or opens a list item, starts a new block.
+                    if continuation_indent.is_some_and(|indent| indent_columns < indent)
+                        || starts_list_item(&next_line[indent_bytes..])
+                    {
+                        break;
+                    }
                     let Some((piece, piece_reaches_end)) =
-                        url_line_piece(&next_line[indent_bytes..])
+                        url_line_piece(&next_line[indent_bytes..], LinkTail::PaddingOrColumn)
                     else {
                         break;
                     };
@@ -361,6 +391,7 @@ impl Terminal {
                         touched = true;
                     }
                     url.push_str(piece);
+                    continuation_indent = Some(indent_columns);
                     groups += 1;
                     row = self.logical_line_end(next, bottom);
                     continues = piece_reaches_end && self.url_may_continue(piece, next_line);
@@ -558,7 +589,7 @@ fn http_url_from(text: &str) -> Option<&str> {
     if !text.starts_with("https://") && !text.starts_with("http://") {
         return None;
     }
-    let (url, _) = url_line_piece(text)?;
+    let (url, _) = url_line_piece(text, LinkTail::Padding)?;
     let min = if url.starts_with("https://") { 8 } else { 7 };
     (url.len() > min).then_some(url)
 }
@@ -567,7 +598,7 @@ fn http_url_from(text: &str) -> Option<&str> {
 /// the URL column. Trailing spaces and a right-aligned message clock count as
 /// padding, so a wrap after `?` still joins. The first piece may be only
 /// `https://`; a later indented row supplies the host.
-fn url_line_piece(text: &str) -> Option<(&str, bool)> {
+fn url_line_piece(text: &str, tail: LinkTail) -> Option<(&str, bool)> {
     let raw_len = text
         .find(|ch: char| {
             ch.is_whitespace()
@@ -576,7 +607,11 @@ fn url_line_piece(text: &str) -> Option<(&str, bool)> {
         })
         .unwrap_or(text.len());
     let raw = &text[..raw_len];
-    let padding = url_tail_is_padding(&text[raw_len..]);
+    let rest = &text[raw_len..];
+    let padding = url_tail_is_padding(rest)
+        || tail == LinkTail::PaddingOrColumn
+            && url_ends_unfinished(raw)
+            && rest.starts_with(&" ".repeat(COLUMN_GAP)[..]);
     let piece = if padding {
         raw.trim_end_matches(['.', ',', ';', '!'])
     } else {
@@ -592,6 +627,28 @@ fn url_ends_unfinished(piece: &str) -> bool {
         .is_some_and(|last| matches!(last, '/' | '-' | '_' | '?' | '&' | '=' | '%' | '#'))
 }
 
+/// A run of [`COLUMN_GAP`] spaces after a word, as in a table row.
+fn has_column_gap(text: &str) -> bool {
+    text.contains(&" ".repeat(COLUMN_GAP)[..])
+}
+
+/// `- `, `* `, `+ `, `• `, `1. ` or `2) ` opening a Markdown-style list item.
+fn starts_list_item(text: &str) -> bool {
+    let marker = if text.starts_with(['-', '*', '+', '•']) {
+        text.chars().next().map_or(0, char::len_utf8)
+    } else {
+        let digits = text.len()
+            - text
+                .trim_start_matches(|ch: char| ch.is_ascii_digit())
+                .len();
+        if digits == 0 || digits > 3 || !text[digits..].starts_with(['.', ')']) {
+            return false;
+        }
+        digits + 1
+    };
+    text[marker..].starts_with(' ')
+}
+
 /// A column-zero continuation with a slash, a dot, a query marker, or a brace.
 fn continuation_has_structure(piece: &str) -> bool {
     piece
@@ -599,12 +656,16 @@ fn continuation_has_structure(piece: &str) -> bool {
         .any(|ch| matches!(ch, '/' | '.' | '?' | '&' | '=' | '%' | '#' | '{'))
 }
 
-/// Host, path, query, or a braced filename such as `{png,svg}`.
+/// Host, path, query, or a braced filename such as `{png,svg}`, with at
+/// least one letter or digit.
 fn looks_like_url_continuation(piece: &str) -> bool {
     let mut chars = piece.chars();
     let Some(first) = chars.next() else {
         return false;
     };
+    if !piece.chars().any(|ch| ch.is_ascii_alphanumeric()) {
+        return false;
+    }
     if !(first.is_ascii_alphanumeric() || matches!(first, '%' | '/' | '.' | '-' | '_' | '~' | '{'))
     {
         return false;
@@ -991,6 +1052,133 @@ mod tests {
         assert!(
             dest(7, generated).is_none(),
             "the words between the two paths stay prose"
+        );
+    }
+
+    #[test]
+    fn indented_bullet_links_stop_at_the_next_bullet() {
+        // A Markdown list wrapped at path separators into a 60-column pane:
+        // each bullet's continuation is indented two columns past its dash.
+        // The last row of each link ends within a few columns of the margin,
+        // and the next bullet's dash must not join it.
+        let rows = [
+            "     - PNG: https://mlp.ap.tesla.services/stark_service/s11/",
+            "       cluster/api/v1/fetch_file_from_stark?path=/home/",
+            "       dmalyshau/optimus-perf/realtime_pct_comparison.png",
+            "     - SVG: https://mlp.ap.tesla.services/stark_service/s11/",
+            "       cluster/api/v1/fetch_file_from_stark?path=/home/",
+            "       dmalyshau/optimus-perf/realtime_pct_comparison.svg",
+            "     - Local files: /home/dmalyshau/optimus-perf/",
+            "       realtime_pct_comparison.{png,svg} (generated by /",
+            "       home/dmalyshau/optimus-perf/plot_realtime_bars.py).",
+        ];
+        let png = concat!(
+            "https://mlp.ap.tesla.services/stark_service/s11/",
+            "cluster/api/v1/fetch_file_from_stark?path=/home/",
+            "dmalyshau/optimus-perf/realtime_pct_comparison.png",
+        );
+        let svg = concat!(
+            "https://mlp.ap.tesla.services/stark_service/s11/",
+            "cluster/api/v1/fetch_file_from_stark?path=/home/",
+            "dmalyshau/optimus-perf/realtime_pct_comparison.svg",
+        );
+        let files = "/home/dmalyshau/optimus-perf/realtime_pct_comparison.{png,svg}";
+        let script = "/home/dmalyshau/optimus-perf/plot_realtime_bars.py";
+        for columns in [60, 62, 64, 80] {
+            let mut terminal = Terminal::new(core::Size::new(columns, 12).unwrap(), 0);
+            for row in rows {
+                terminal.feed(row.as_bytes());
+                terminal.feed(b"\r\n");
+            }
+            let dest = |line, column| {
+                terminal
+                    .link_destination(index::Point::new(index::Line(line), index::Column(column)))
+            };
+            let https = "     - PNG: ".chars().count();
+            assert_eq!(dest(0, https).as_deref(), Some(png), "{columns} columns");
+            assert_eq!(dest(1, 7).as_deref(), Some(png), "{columns} columns");
+            assert_eq!(dest(2, 7).as_deref(), Some(png), "{columns} columns");
+            assert_eq!(dest(3, https).as_deref(), Some(svg), "{columns} columns");
+            assert_eq!(dest(4, 7).as_deref(), Some(svg), "{columns} columns");
+            assert_eq!(dest(5, 7).as_deref(), Some(svg), "{columns} columns");
+            assert!(
+                dest(3, 5).is_none(),
+                "the dash is a bullet, {columns} columns"
+            );
+            let path = "     - Local files: ".chars().count();
+            assert_eq!(dest(6, path).as_deref(), Some(files), "{columns} columns");
+            assert_eq!(dest(7, 7).as_deref(), Some(files), "{columns} columns");
+            let slash = "       realtime_pct_comparison.{png,svg} (generated by "
+                .chars()
+                .count();
+            assert_eq!(dest(7, slash).as_deref(), Some(script), "{columns} columns");
+            assert_eq!(dest(8, 7).as_deref(), Some(script), "{columns} columns");
+        }
+    }
+
+    #[test]
+    fn a_link_beside_a_sidebar_joins_its_next_row() {
+        // OpenCode prints a cost sidebar to the right of the transcript. The
+        // URL stops on `/` at the transcript's margin and the sidebar's text
+        // follows after a gap; the path continues on the next indented row.
+        let mut terminal = Terminal::new(core::Size::new(120, 4).unwrap(), 0);
+        terminal.feed(
+            concat!(
+                " Prototyped the dedicated \"MARS worker\" thread inside https://github-ap.tesla.com/      $41.31 spent\r\n",
+                " autonomy/pinta/pull/7348 (commit 2ecb2db2c1, touching only simulator/systems/\r\n",
+                " mars_system.{hpp,cpp}):\r\n",
+            )
+            .as_bytes(),
+        );
+        let expected = "https://github-ap.tesla.com/autonomy/pinta/pull/7348";
+        let https = " Prototyped the dedicated \"MARS worker\" thread inside "
+            .chars()
+            .count();
+        let dest = |line, column| {
+            terminal.link_destination(index::Point::new(index::Line(line), index::Column(column)))
+        };
+        assert_eq!(dest(0, https).as_deref(), Some(expected));
+        assert_eq!(dest(1, 3).as_deref(), Some(expected));
+        let spent = " Prototyped the dedicated \"MARS worker\" thread inside https://github-ap.tesla.com/      $"
+            .chars()
+            .count();
+        assert!(
+            dest(0, spent).is_none(),
+            "the sidebar is not part of the link"
+        );
+    }
+
+    #[test]
+    fn a_table_of_paths_keeps_each_cell() {
+        let mut terminal = Terminal::new(core::Size::new(80, 4).unwrap(), 0);
+        terminal.feed(
+            concat!(
+                "  src/      /home/user/src/      sources\r\n",
+                "  build/    /home/user/build/    outputs\r\n",
+            )
+            .as_bytes(),
+        );
+        let path = "  src/      ".chars().count();
+        assert!(
+            terminal
+                .link_destination(index::Point::new(index::Line(0), index::Column(path)))
+                .is_none(),
+            "a path cell does not join the next table row"
+        );
+    }
+
+    #[test]
+    fn a_finished_link_beside_other_text_stays_on_its_row() {
+        // A gap alone is not a column: a link that does not end on an
+        // unfinished marker keeps its own row.
+        let mut terminal = Terminal::new(core::Size::new(80, 4).unwrap(), 0);
+        terminal.feed(b" See https://example.com/docs      $1.00 spent\r\n and then run it.\r\n");
+        let https = " See ".chars().count();
+        assert_eq!(
+            terminal
+                .link_destination(index::Point::new(index::Line(0), index::Column(https)))
+                .as_deref(),
+            Some("https://example.com/docs")
         );
     }
 

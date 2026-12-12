@@ -73,10 +73,13 @@ that stream and reconnects once without retrying the non-idempotent command.
 
 The **Notes** icon in the sidebar footer exposes key/value notes attached to
 the selected tmux window. Opening it inverts the notebook. A nonzero count is
-shown in the corner of the collapsed icon; an empty session shows no digit.
+shown as a solid badge on the corner of the collapsed icon; an empty session
+shows no badge.
 The editor grows upward from the bottom by exactly the rows it needs, up to
 the space needed to keep the terminal usable; larger sets scroll. This local
-editor leaves the remote tmux client size and pane layout unchanged. Each row
+editor leaves the remote tmux client size and pane layout unchanged, so the
+terminal above it hides whole rows at its top (scroll up to see them) rather
+than cutting a row in half. Each row
 has a name, value, and delete button; the first empty row creates another note.
 The `@` prefix is implicit. Starcom accepts a nonempty name of up to 64 ASCII
 letters, digits, dots, underscores, and hyphens; spaces and other characters
@@ -156,9 +159,10 @@ default 14), the screen effect (`effect`, `none`, `wave`, `matrix`, or
 `retro`), and how long a quiet connected tab waits before its row leaves the
 active green (`idle`, default 30 seconds, 0 off; see
 `etc/workspace.conf.example`). Quiet rows then spread from green toward dark
-blue between the newest and oldest quiet tab, on a log scale. Adding a
-session, and an automatic reconnect, leave those quiet colors where they
-were. The redraw, font, effect, and idle settings are also on the
+blue between the newest and oldest quiet tab, on a log scale. Only output
+from the remote program turns a row green again. Adding a session, an
+automatic reconnect, a resynchronization, and the redraw after a resize leave
+those quiet colors where they were. The redraw, font, effect, and idle settings are also on the
 **Settings** panel. The last-used session is the target used to resume
 that tab on startup.
 Nothing that would let a reader of that file connect is written: no keys, no
@@ -318,7 +322,9 @@ cell has one, otherwise an `http(s)` URL or wrapped absolute path covering
 the cell (including when the link is split across soft-wrapped rows,
 hard-wrapped inside a TUI box, hard-wrapped after `?` or a Grok message clock
 onto the next indented row, or hard-wrapped at column zero after an
-unfinished `/` or `?`),
+unfinished `/` or `?`; a link that stops on `/` beside a sidebar's text
+joins its next row too, while a list bullet or a step back out of the
+indentation ends it),
 or — for a short underlined "click here to copy" affordance whose OSC 8 tmux
 has stripped — a URL on the same or an adjacent line. A long underlined run is
 treated as content, not a link. Hover shows the destination. A tiny pointer
