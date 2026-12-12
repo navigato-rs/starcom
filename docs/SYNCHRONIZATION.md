@@ -99,13 +99,27 @@ There is no pane-input API on this path, no offline keystroke queue, and no
 network reconnect scheduler. It does not promote the existing connection policy
 into its interactive `Live` state.
 
-The initial limits are 32 panes across the managed server workspace, 1,000
-requested history rows per pane, a 64 KiB outgoing command list, 256 pending
-commands, 8 MiB per batch, the existing 1 MiB reply budget, and a conservative
+The limits are 64 panes across the managed server workspace (every logical
+session on that server), 1,000 requested history rows per pane, a 512 KiB
+outgoing command list, 260 commands in one transaction and 1,024 pending,
+32 MiB per batch, the existing 1 MiB reply budget, and a conservative
 1,048,576-cell allocation budget per logical tmux window. Pane count, individual
 pane geometry, and per-pane terminal buffers still bound the workspace total;
 unrelated windows do not consume one another's allowance. Budgets are explicit
-safety limits, not measured performance claims.
+safety limits, not performance claims.
+
+One full snapshot over loopback SSH, debug build, every pane full and 1,000
+history rows requested (`starcom-inspect --watch`, 2026-12-12):
+
+| Panes | Layout | Time | Peak memory |
+| --- | --- | --- | --- |
+| 40 | 10 windows of 4, 240x80 each | 1.0 s | 130 MiB |
+| 64 | 64 windows of 1, 240x80 each | 1.7 s | 424 MiB |
+| 128 | 16 windows of 8, 240x80 each | 2.6 s | 298 MiB |
+| 128 | 128 windows of 1, 240x80 each | 3.2 s | 839 MiB |
+
+Memory follows panes times history times width, so the 64-pane limit keeps the
+worst case near 420 MiB; raising it to 128 would double that.
 
 ## Validation gate
 

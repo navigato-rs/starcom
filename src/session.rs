@@ -220,11 +220,8 @@ pub(crate) fn restore(
     // Drain all previously ordered output before this reply. This changes only
     // this control client, not the remote programs or other attached clients.
     inspector.request("refresh-client -f no-output\n")?;
+    // At most `snapshot::MAX_PANES`; the listing names the count otherwise.
     let panes = inspector.panes()?;
-    anyhow::ensure!(
-        panes.len() <= snapshot::MAX_PANES,
-        "too many panes for live snapshot"
-    );
     verify_snapshot_environment(inspector, session, &panes)?;
     let ids: Vec<_> = panes.iter().map(|pane| pane.id).collect();
     let commands = snapshot_commands(&ids, history);
@@ -480,8 +477,11 @@ mod tests {
             .map(|id| tmuxctl::PaneId(id.try_into().unwrap()))
             .collect();
         let commands = snapshot_commands(&maximum, snapshot::MAX_HISTORY_LINES);
-        assert!(commands.len() <= 256);
-        assert!(commands.join(" ; ").len() < 64 * 1024);
+        // The whole list is one transaction: it must fit every bound on the
+        // way, or the snapshot fails below its advertised pane count.
+        assert_eq!(commands.len(), inspect::MAX_BATCH);
+        assert!(commands.len() <= inspect::control_limits().pending_commands);
+        assert!(commands.join(" ; ").len() < 512 * 1024);
     }
 
     #[test]

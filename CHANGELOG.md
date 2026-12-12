@@ -124,6 +124,11 @@
 - When a Starcom command ended the attached tmux session and tmux's exit
   arrived together with the command's reply, the exit is reported instead of
   being taken for a dropped connection and retried.
+- A server shows up to 64 panes across all its logical sessions, up from
+  32. Each snapshot covers the whole managed tmux session, so the old limit
+  failed every tab on a host with, say, nine four-pane sessions; a 32-pane
+  snapshot also exceeded the 128-command queue and failed at 32 itself. The
+  error over the limit names the pane count.
 
 ## v0.3.1
 

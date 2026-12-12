@@ -25,7 +25,8 @@ impl Default for Limits {
             line_bytes: 4 * 1024 * 1024 + 128,
             reply_bytes: 1024 * 1024,
             reply_lines: 16 * 1024,
-            pending_commands: 128,
+            // A full snapshot is one command list of `inspect::MAX_BATCH`.
+            pending_commands: 1024,
         }
     }
 }
