@@ -60,6 +60,10 @@
   than across every window sharing a server connection. Unrelated sessions no
   longer exhaust one another's budget; pane count, individual dimensions,
   history, captures, and each window's split tree remain bounded.
+- Session listing, creation, migration, and termination judge the remote
+  command by its exit status. A failure after some output is no longer taken
+  for success, and a login script's stderr warning no longer fails a command
+  that worked.
 
 ## v0.3.1
 
