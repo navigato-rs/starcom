@@ -90,6 +90,11 @@
   snapshot also exceeded the 128-command queue and failed at 32 itself.
 - A failed save of the tab list (a full disk, say) is retried on the next
   change and at exit. It used to stop saving until restart.
+- Connecting from **+** to a server whose tabs are reconnecting or red joins
+  that server's one attachment (restarting it if stopped) instead of opening
+  a second one. Creating a session on a server whose attachment must be
+  upgraded (read-only, or a larger History) waits for the restarted
+  attachment instead of failing.
 - Enter in the new-session field creates that window, the same as clicking
   **Create**.
 - Creating a session refuses a name that already exists on that server. Each

@@ -795,10 +795,16 @@ impl Client {
         Ok(())
     }
 
+    /// Ask the server's attachment for a new window. While an attachment is
+    /// starting (a policy upgrade restarts it) the request waits for its
+    /// snapshot; the worker still refuses a name another client took.
     pub(crate) fn create_window(&self, name: core::SessionName) -> anyhow::Result<()> {
         let mut state = self.lock();
         anyhow::ensure!(
-            matches!(state.phase, Phase::Watching | Phase::Resynchronizing),
+            matches!(
+                state.phase,
+                Phase::Connecting | Phase::Reconnecting | Phase::Watching | Phase::Resynchronizing
+            ),
             "connect before creating another session"
         );
         anyhow::ensure!(
@@ -809,13 +815,12 @@ impl Client {
             state.create_window.is_none(),
             "a session is already being created"
         );
-        match state.view.as_ref() {
-            None => anyhow::bail!("connect before creating another session"),
-            Some(view) => anyhow::ensure!(
+        if let Some(view) = state.view.as_ref() {
+            anyhow::ensure!(
                 !view.name_in_use(name.as_str(), None),
                 "a logical session named '{}' already exists",
                 name.as_str()
-            ),
+            );
         }
         state.create_window = Some(name);
         if let Some(ref wake) = state.io_wake {

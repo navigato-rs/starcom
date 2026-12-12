@@ -299,6 +299,15 @@ fn busy_phase(phase: desktop::Phase) -> bool {
     )
 }
 
+/// Live, or an attachment in progress that a new tab can wait on.
+fn attached_phase(phase: desktop::Phase) -> bool {
+    live_phase(phase)
+        || matches!(
+            phase,
+            desktop::Phase::Connecting | desktop::Phase::Reconnecting
+        )
+}
+
 fn live_phase(phase: desktop::Phase) -> bool {
     matches!(
         phase,
@@ -1994,16 +2003,28 @@ impl Workspace {
                         && id == self.composer.id
                         && matches!(action.as_ref(), ui::Action::CreateSession(_));
                     let session_create = matches!(action.as_ref(), ui::Action::CreateSession(_));
+                    // One server, one client. Connect joins it in any phase,
+                    // restarting it if it stopped; a second client would split
+                    // the server's tabs across two attachments and two
+                    // reconnect schedules. Create needs it live or attaching;
+                    // a stopped server goes through the one-shot create, whose
+                    // Connect then joins here.
                     let reusable = if composer_connect || session_create {
                         match action.as_ref() {
-                            ui::Action::Connect(connection)
-                            | ui::Action::CreateSession(connection) => {
+                            ui::Action::Connect(connection) => {
+                                let key = connection.server_key();
+                                self.tabs
+                                    .iter()
+                                    .find(|tab| tab.server.as_ref() == Some(&key))
+                                    .map(|tab| sync::Arc::clone(&tab.client))
+                            }
+                            ui::Action::CreateSession(connection) => {
                                 let key = connection.server_key();
                                 self.tabs
                                     .iter()
                                     .find(|tab| {
                                         tab.server.as_ref() == Some(&key)
-                                            && live_phase(tab.client.phase())
+                                            && attached_phase(tab.client.phase())
                                     })
                                     .map(|tab| sync::Arc::clone(&tab.client))
                             }
@@ -2033,9 +2054,12 @@ impl Workspace {
                             ui::Action::Connect(connection) => {
                                 let key = connection.server_key();
                                 let started = if let Some(client) = reusable {
-                                    client.ensure_policy(connection.clone())?;
-                                    tab.client = client;
-                                    Ok(())
+                                    if attached_phase(client.phase()) {
+                                        client.ensure_policy(connection.clone())
+                                    } else {
+                                        client.reconnect(connection.clone())
+                                    }
+                                    .map(|()| tab.client = client)
                                 } else if tab.server.is_some() {
                                     tab.client.reconnect(connection)
                                 } else {
