@@ -54,10 +54,7 @@ struct State {
     _registry: Option<WlRegistry>,
     _seats: Vec<WlSeat>,
     devices: Vec<WlDataDevice>,
-    offer: Option<WlDataOffer>,
-    serial: u32,
-    uri_list: bool,
-    hovering: bool,
+    offers: Offers<WlDataOffer>,
     dropped: Vec<path::PathBuf>,
     pending: Option<sync::mpsc::Receiver<Result<Vec<path::PathBuf>, String>>>,
     error: Option<String>,
@@ -93,10 +90,7 @@ impl WaylandDrop {
             _registry: Some(registry),
             _seats: Vec::new(),
             devices: Vec::new(),
-            offer: None,
-            serial: 0,
-            uri_list: false,
-            hovering: false,
+            offers: Offers::default(),
             dropped: Vec::new(),
             pending: None,
             error: None,
@@ -119,7 +113,7 @@ impl WaylandDrop {
         let _ = self.queue.dispatch_pending(&mut self.state);
         self.state.finish_pending();
         Pump {
-            hovering: self.state.hovering,
+            hovering: self.state.offers.hovering(),
             dropped: std::mem::take(&mut self.state.dropped),
             error: self.state.error.take(),
         }
@@ -134,33 +128,37 @@ impl State {
         self._seats.push(seat);
     }
 
-    fn accept_if_ours(&mut self, surface: &WlSurface, serial: u32, offer: Option<WlDataOffer>) {
+    fn enter(&mut self, surface: &WlSurface, serial: u32, offer: Option<WlDataOffer>) {
         let ours = self
             .surface
             .is_none_or(|id| surface.id().protocol_id() == id);
-        self.serial = serial;
-        self.hovering = ours && self.uri_list;
-        if let Some(offer) = offer {
-            if ours && self.uri_list {
-                offer.accept(serial, Some(URI_LIST.to_owned()));
-                if offer.version() >= 3 {
-                    offer.set_actions(DndAction::Copy, DndAction::Copy);
-                }
-            } else {
-                offer.accept(serial, None);
-            }
-            self.offer = Some(offer);
+        let (files, stale) = self.offers.enter(offer.clone(), ours);
+        for stale in stale {
+            stale.destroy();
         }
-        if !ours {
-            self.hovering = false;
+        let Some(offer) = offer else {
+            return;
+        };
+        if files {
+            offer.accept(serial, Some(URI_LIST.to_owned()));
+            if offer.version() >= 3 {
+                offer.set_actions(DndAction::Copy, DndAction::Copy);
+            }
+        } else {
+            offer.accept(serial, None);
         }
     }
 
     fn take_uri_list(&mut self, conn: &Connection) {
-        let Some(offer) = self.offer.take() else {
+        let Some((offer, files)) = self.offers.drop() else {
             return;
         };
+        if !files {
+            offer.destroy();
+            return;
+        }
         let Ok((mut reader, writer)) = io::pipe() else {
+            offer.destroy();
             self.error = Some("could not create the file-drop pipe".to_owned());
             return;
         };
@@ -169,9 +167,8 @@ impl State {
         if offer.version() >= 3 {
             offer.finish();
         }
+        offer.destroy();
         let _ = conn.flush();
-        self.hovering = false;
-        self.uri_list = false;
         if self.pending.is_some() {
             self.error = Some("another Wayland file drop is still being read".to_owned());
             return;
@@ -209,6 +206,91 @@ impl State {
                 self.pending = None;
             }
         }
+    }
+}
+
+/// Which data offer is a drag over the window. `wl_data_device.data_offer`
+/// introduces drag and clipboard offers alike, each followed at once by its
+/// MIME types; only the `enter` or `selection` after that says which it was.
+/// Treating every new offer as a drag showed the drop overlay whenever a file
+/// manager put files on the clipboard.
+struct Offers<O> {
+    /// The newest offer and whether it lists `text/uri-list`, until an
+    /// `enter` or `selection` claims it.
+    introduced: Option<(O, bool)>,
+    /// The drag over the window, and whether it brings files to this
+    /// window's surface.
+    drag: Option<(O, bool)>,
+}
+
+impl<O> Default for Offers<O> {
+    fn default() -> Self {
+        Self {
+            introduced: None,
+            drag: None,
+        }
+    }
+}
+
+impl<O: PartialEq> Offers<O> {
+    /// Returns an earlier offer nothing claimed, to destroy.
+    fn introduce(&mut self, offer: O) -> Option<O> {
+        self.introduced
+            .replace((offer, false))
+            .map(|(unclaimed, _)| unclaimed)
+    }
+
+    fn lists_files(&mut self, offer: &O) {
+        if let Some((ref introduced, ref mut files)) = self.introduced
+            && introduced == offer
+        {
+            *files = true;
+        }
+    }
+
+    /// Whether to accept files, and offers to destroy: a drag that never
+    /// left, or an introduced offer this enter did not claim.
+    fn enter(&mut self, offer: Option<O>, ours: bool) -> (bool, Vec<O>) {
+        let mut stale = Vec::new();
+        let mut files = false;
+        if let Some((introduced, lists_files)) = self.introduced.take() {
+            if offer.as_ref() == Some(&introduced) {
+                files = ours && lists_files;
+            } else {
+                stale.push(introduced);
+            }
+        }
+        if let Some((previous, _)) = self.drag.take()
+            && offer.as_ref() != Some(&previous)
+        {
+            stale.push(previous);
+        }
+        self.drag = offer.map(|offer| (offer, files));
+        (files, stale)
+    }
+
+    fn leave(&mut self) -> Option<O> {
+        self.drag.take().map(|(offer, _)| offer)
+    }
+
+    /// The dropped offer and whether it brings files.
+    fn drop(&mut self) -> Option<(O, bool)> {
+        self.drag.take()
+    }
+
+    /// The clipboard offer, to destroy; a drag in progress keeps its own.
+    fn selection(&mut self, offer: &O) -> Option<O> {
+        match self.introduced.take() {
+            Some((introduced, _)) if introduced == *offer => Some(introduced),
+            other => {
+                self.introduced = other;
+                None
+            }
+        }
+    }
+
+    fn hovering(&self) -> bool {
+        self.drag.as_ref().is_some_and(|&(_, files)| files)
     }
 }
 
@@ -382,22 +464,30 @@ impl Dispatch<WlDataDevice, ()> for State {
     ) {
         match event {
             wl_data_device::Event::DataOffer { id } => {
-                state.uri_list = false;
-                state.offer = Some(id);
+                if let Some(unclaimed) = state.offers.introduce(id) {
+                    unclaimed.destroy();
+                }
             }
             wl_data_device::Event::Enter {
                 serial,
                 surface,
                 id,
                 ..
-            } => state.accept_if_ours(&surface, serial, id),
+            } => state.enter(&surface, serial, id),
             wl_data_device::Event::Leave => {
-                state.hovering = false;
-                state.offer = None;
-                state.uri_list = false;
+                if let Some(offer) = state.offers.leave() {
+                    offer.destroy();
+                }
             }
             wl_data_device::Event::Drop => state.take_uri_list(conn),
-            wl_data_device::Event::Motion { .. } | wl_data_device::Event::Selection { .. } => {}
+            // The clipboard: winit's own connection serves copy and paste,
+            // so this device's copy of the offer is released at once.
+            wl_data_device::Event::Selection { id } => {
+                if let Some(offer) = id.and_then(|id| state.offers.selection(&id)) {
+                    offer.destroy();
+                }
+            }
+            wl_data_device::Event::Motion { .. } => {}
             _ => {}
         }
     }
@@ -414,14 +504,7 @@ impl Dispatch<WlDataOffer, ()> for State {
     ) {
         match event {
             wl_data_offer::Event::Offer { mime_type } if mime_type == URI_LIST => {
-                state.uri_list = true;
-                if state.hovering || state.offer.is_some() {
-                    offer.accept(state.serial, Some(URI_LIST.to_owned()));
-                    if offer.version() >= 3 {
-                        offer.set_actions(DndAction::Copy, DndAction::Copy);
-                    }
-                    state.hovering = true;
-                }
+                state.offers.lists_files(offer);
             }
             wl_data_offer::Event::Offer { .. }
             | wl_data_offer::Event::SourceActions {
@@ -459,6 +542,42 @@ mod tests {
         );
         let too_many = "file:///tmp/a\n".repeat(MAX_DROPPED_FILES + 1);
         assert!(parse_uri_list(&too_many).is_err());
+    }
+
+    #[test]
+    fn clipboard_offers_are_not_drags() {
+        let mut offers = Offers::default();
+        // A file manager copies files: an offer with text/uri-list, then
+        // `selection`. Nothing hovers, and the offer is released.
+        assert_eq!(offers.introduce(1), None);
+        offers.lists_files(&1);
+        assert!(!offers.hovering());
+        assert_eq!(offers.selection(&1), Some(1));
+        assert_eq!(offers.drop(), None);
+
+        // A drag of files onto the window.
+        assert_eq!(offers.introduce(2), None);
+        offers.lists_files(&2);
+        assert_eq!(offers.enter(Some(2), true), (true, vec![]));
+        assert!(offers.hovering());
+        // A clipboard change during the drag leaves the drag alone.
+        assert_eq!(offers.introduce(3), None);
+        offers.lists_files(&3);
+        assert_eq!(offers.selection(&3), Some(3));
+        assert!(offers.hovering());
+        assert_eq!(offers.drop(), Some((2, true)));
+        assert!(!offers.hovering());
+        assert_eq!(offers.leave(), None);
+
+        // Text, or files over another surface, are refused.
+        offers.introduce(4);
+        assert_eq!(offers.enter(Some(4), true), (false, vec![]));
+        assert_eq!(offers.leave(), Some(4));
+        offers.introduce(5);
+        offers.lists_files(&5);
+        assert_eq!(offers.enter(Some(5), false), (false, vec![]));
+        assert!(!offers.hovering());
+        assert_eq!(offers.drop(), Some((5, false)));
     }
 
     #[test]

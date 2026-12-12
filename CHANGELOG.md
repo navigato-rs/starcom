@@ -80,6 +80,9 @@
 - Output arriving during a long drag-selection is no longer cut off after
   1 MiB, which left the pane wrong until its next refresh. Past that, the
   drag sees live output.
+- On Wayland, copying files in a file manager no longer shows the drop
+  overlay, and a clipboard change during a drag no longer replaces the
+  dragged files. Clipboard offers were taken for drags.
 
 ## v0.3.1
 
