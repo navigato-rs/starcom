@@ -277,8 +277,19 @@ pub(crate) fn restore(
         restored.push(pane);
     }
     let mut view = snapshot::View::new_named(session, restored, windows)?;
+    for window in inspector.take_closed_windows() {
+        view.record_closed_window(window);
+    }
     for (completed, notification) in batch.notifications {
         if completed < commands.len() {
+            // The capture already omits a window closed before it, but the
+            // workspace still needs to hear that the close was deliberate.
+            if let tmuxctl::Notification::WindowClose(window)
+            | tmuxctl::Notification::UnlinkedWindowClose(window) = notification
+            {
+                view.record_closed_window(window);
+                continue;
+            }
             // Everything before the enable-output reply is superseded by the
             // capture. Unexpected pane bytes here violate the tested boundary.
             anyhow::ensure!(

@@ -127,6 +127,10 @@ pub struct Inspector {
     /// session means the attach never happened, which is a different failure
     /// from a session that ended later.
     answered: bool,
+    /// Windows tmux reported closed in replies whose other notifications
+    /// were not needed. A resync records them in its new view, so a window
+    /// the user closed mid-resync is not mistaken for a missing one.
+    closed_windows: collections::BTreeSet<tmuxctl::WindowId>,
     /// Round-trip of the last small control command. Not a probe.
     pub last_rtt: Option<time::Duration>,
 }
@@ -160,6 +164,7 @@ impl Inspector {
             #[cfg(feature = "gui")]
             pending_input: collections::VecDeque::new(),
             answered: false,
+            closed_windows: collections::BTreeSet::new(),
             last_rtt: None,
         })
     }
@@ -240,7 +245,19 @@ impl Inspector {
 
     pub(crate) fn request(&mut self, command: &str) -> anyhow::Result<Vec<String>> {
         let mut batch = self.request_batch(&[command.to_owned()])?;
+        for (_, notification) in &batch.notifications {
+            if let tmuxctl::Notification::WindowClose(window)
+            | tmuxctl::Notification::UnlinkedWindowClose(window) = *notification
+            {
+                self.closed_windows.insert(window);
+            }
+        }
         Ok(batch.replies.remove(0))
+    }
+
+    /// Windows closed during requests whose notifications were dropped.
+    pub(crate) fn take_closed_windows(&mut self) -> collections::BTreeSet<tmuxctl::WindowId> {
+        std::mem::take(&mut self.closed_windows)
     }
 
     fn live_request(
