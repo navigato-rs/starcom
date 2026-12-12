@@ -68,6 +68,8 @@
   tmux's "no server running" to stderr. Only stderr since the last completed
   command now explains a failure, and a long session no longer fails once
   64 KiB of stderr has accumulated.
+- A failed save of the tab list (a full disk, say) is retried on the next
+  change and at exit. It used to stop saving until restart.
 
 ## v0.3.1
 
