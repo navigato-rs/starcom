@@ -77,6 +77,9 @@
   command by its exit status. A failure after some output is no longer taken
   for success, and a login script's stderr warning no longer fails a command
   that worked.
+- When a Starcom command ended the attached tmux session and tmux's exit
+  arrived together with the command's reply, the exit is reported instead of
+  being taken for a dropped connection and retried.
 - Enter in the new-session field creates that window, the same as clicking
   **Create**.
 - Creating a session refuses a name that already exists on that server. Each
