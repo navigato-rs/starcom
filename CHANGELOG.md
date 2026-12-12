@@ -129,6 +129,13 @@
   failed every tab on a host with, say, nine four-pane sessions; a 32-pane
   snapshot also exceeded the 128-command queue and failed at 32 itself. The
   error over the limit names the pane count.
+- Connecting from **+** to a server whose tabs are reconnecting or red joins
+  that server's one attachment (restarting it if stopped) instead of opening
+  a second one. So does Reconnect on a tab restored while the SSH config
+  could not be read. Creating a session on a server whose attachment must
+  be upgraded (read-only, or a larger History) waits for the restarted
+  attachment instead of failing; if that attempt fails, the server's error
+  says the session was not created.
 
 ## v0.3.1
 

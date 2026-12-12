@@ -260,6 +260,15 @@ fn busy_phase(phase: desktop::Phase) -> bool {
     )
 }
 
+/// Live, or an attachment in progress that a new tab can wait on.
+fn attached_phase(phase: desktop::Phase) -> bool {
+    live_phase(phase)
+        || matches!(
+            phase,
+            desktop::Phase::Connecting | desktop::Phase::Reconnecting
+        )
+}
+
 fn live_phase(phase: desktop::Phase) -> bool {
     matches!(
         phase,
@@ -1990,16 +1999,36 @@ impl Workspace {
                         && id == self.composer.id
                         && matches!(action.as_ref(), ui::Action::CreateSession(_));
                     let session_create = matches!(action.as_ref(), ui::Action::CreateSession(_));
-                    let reusable = if composer_connect || session_create {
+                    // A tab restored while the SSH config was unreadable has no
+                    // server yet; its Reconnect joins one another tab attached.
+                    let unbound_connect = matches!(action.as_ref(), ui::Action::Connect(_))
+                        && self
+                            .tabs
+                            .iter()
+                            .any(|tab| tab.id == id && tab.server.is_none());
+                    // One server, one client. Connect joins it in any phase,
+                    // restarting it if it stopped; a second client would split
+                    // the server's tabs across two attachments and two
+                    // reconnect schedules. Create needs it live or starting;
+                    // a stopped or reconnecting server goes through the
+                    // one-shot create, whose Connect then joins here.
+                    let reusable = if composer_connect || session_create || unbound_connect {
                         match action.as_ref() {
-                            ui::Action::Connect(connection)
-                            | ui::Action::CreateSession(connection) => {
+                            ui::Action::Connect(connection) => {
+                                let key = connection.server_key();
+                                self.tabs
+                                    .iter()
+                                    .find(|tab| tab.id != id && tab.server.as_ref() == Some(&key))
+                                    .map(|tab| sync::Arc::clone(&tab.client))
+                            }
+                            ui::Action::CreateSession(connection) => {
                                 let key = connection.server_key();
                                 self.tabs
                                     .iter()
                                     .find(|tab| {
                                         tab.server.as_ref() == Some(&key)
-                                            && live_phase(tab.client.phase())
+                                            && (live_phase(tab.client.phase())
+                                                || tab.client.phase() == desktop::Phase::Connecting)
                                     })
                                     .map(|tab| sync::Arc::clone(&tab.client))
                             }
@@ -2029,9 +2058,12 @@ impl Workspace {
                             ui::Action::Connect(connection) => {
                                 let key = connection.server_key();
                                 let started = if let Some(client) = reusable {
-                                    client.ensure_policy(connection.clone())?;
-                                    tab.client = client;
-                                    Ok(())
+                                    if attached_phase(client.phase()) {
+                                        client.ensure_policy(connection.clone())
+                                    } else {
+                                        client.reconnect(connection.clone())
+                                    }
+                                    .map(|()| tab.client = client)
                                 } else if tab.server.is_some() {
                                     tab.client.reconnect(connection)
                                 } else {
@@ -2983,6 +3015,84 @@ mod tests {
             Some("Tabs are saved again.")
         );
         assert_eq!(store::load(&file).unwrap().unwrap().font_size, 17);
+    }
+
+    #[test]
+    fn tabs_restored_without_their_ssh_config_share_one_attachment() {
+        let directory = std::env::temp_dir().join(format!(
+            "starcom-config-share-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let file = directory.join("workspace.conf");
+        // Nothing listens on the discard port, so connecting fails at once.
+        let tab = |session: &str| store::Tab {
+            destination: "127.0.0.1".into(),
+            host: "127.0.0.1".into(),
+            user: "alice".into(),
+            session: session.into(),
+            port: 9,
+            interactive: true,
+            reconnect: false,
+            ..store::Tab::default()
+        };
+        store::save(
+            &file,
+            &store::Workspace {
+                tabs: vec![tab("work"), tab("logs")],
+                active: 0,
+                restore_tabs: true,
+                fps: store::DEFAULT_FPS,
+                idle: store::DEFAULT_IDLE,
+                sidebar_width: store::DEFAULT_SIDEBAR_WIDTH,
+                font_size: store::DEFAULT_FONT_SIZE,
+                open_secs: 0,
+                effect: None,
+            },
+        )
+        .unwrap();
+        let mut workspace = idle_workspace(Some(file));
+        workspace.config_error = Some("Could not load SSH config: unterminated quote".into());
+        assert!(
+            workspace
+                .restore_with(|_, _| dialog::BrokenStore::Exit, |_, _| Ok(()))
+                .unwrap()
+        );
+        assert!(!sync::Arc::ptr_eq(
+            &workspace.tabs[0].client,
+            &workspace.tabs[1].client
+        ));
+
+        // The file is fixed; each red tab's Reconnect.
+        workspace.config_error = None;
+        for tab in &mut workspace.tabs {
+            tab.ui.config_load_error = None;
+            tab.ui.refresh_profile();
+        }
+        for index in 0..2 {
+            workspace.active = index;
+            let id = workspace.tabs[index].id;
+            let connection = workspace.tabs[index].ui.form_connection().unwrap();
+            workspace.apply(
+                Action::Tab(id, Box::new(ui::Action::Connect(connection))),
+                || None,
+            );
+        }
+        assert!(
+            sync::Arc::ptr_eq(&workspace.tabs[0].client, &workspace.tabs[1].client),
+            "one server, one attachment"
+        );
+        workspace.tabs[0].client.disconnect();
     }
 
     #[test]
