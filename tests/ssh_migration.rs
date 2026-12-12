@@ -742,6 +742,73 @@ fn pane_text(session: &str) -> String {
     String::from_utf8_lossy(&capture.stdout).into_owned()
 }
 
+/// Killing a session's only pane ends it: tmux prints the command's reply and
+/// then `%exit` right before the channel closes. That exit must close the
+/// session, not read as transport loss that is retried against nothing.
+#[cfg(feature = "gui")]
+#[test]
+#[ignore = "requires the isolated SSH/tmux fixture"]
+fn killing_the_only_pane_closes_the_session_without_a_retry() {
+    use starcom::{core, desktop, input, session};
+    use std::sync;
+
+    let source = "starcom-last-pane";
+    let _ = tmux().args(["kill-session", "-t", source]).status();
+    assert!(
+        tmux()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                source,
+                "-x",
+                "80",
+                "-y",
+                "24",
+                "sleep 600"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = tmux()
+        .args(["list-panes", "-t", source, "-F", "#{pane_id}"])
+        .output()
+        .unwrap();
+    let pane = String::from_utf8(output.stdout).unwrap();
+    let pane_id = tmuxctl::PaneId(pane.trim().strip_prefix('%').unwrap().parse().unwrap());
+
+    let client = desktop::Client::new(sync::Arc::new(|| {})).unwrap();
+    client
+        .connect(desktop::Connection {
+            options: options(),
+            session: core::SessionName::new(source).unwrap(),
+            window: core::SessionName::new("0").unwrap(),
+            socket: Some(root().join("tmux.sock").to_str().unwrap().to_owned()),
+            history: 20,
+            access: session::Access::Interactive,
+            reconnect: true,
+        })
+        .unwrap();
+    wait_until(20, "worker did not attach", || {
+        client.phase() == desktop::Phase::Watching
+    });
+    let target = client.target(pane_id).expect("pane target");
+    client.submit(target, input::Action::KillPane).unwrap();
+    let mut retried = false;
+    wait_until(20, "the session did not end", || {
+        retried |= client.retry().is_some() || client.phase() == desktop::Phase::Reconnecting;
+        client.phase() == desktop::Phase::Disconnected
+    });
+    assert!(!retried, "the orderly end was retried as transport loss");
+    assert_eq!(
+        client.failure(),
+        Some(starcom::reconnect::Failure::MissingSession)
+    );
+    assert_eq!(client.error(), None, "closed, not failed");
+    client.disconnect();
+}
+
 fn wait_until(seconds: u64, message: &str, mut ready: impl FnMut() -> bool) {
     let deadline = time::Instant::now() + time::Duration::from_secs(seconds);
     while !ready() {
