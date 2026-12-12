@@ -73,6 +73,10 @@
   command on the server.
 - Closing a session's last pane while its server was resynchronizing closes
   the tab, instead of turning it red as a missing window.
+- Session listing, creation, migration, and termination judge the remote
+  command by its exit status. A failure after some output is no longer taken
+  for success, and a login script's stderr warning no longer fails a command
+  that worked.
 - Enter in the new-session field creates that window, the same as clicking
   **Create**.
 - Creating a session refuses a name that already exists on that server. Each

@@ -4,13 +4,17 @@
 //! into existence. Migration is the only compatibility path: it moves windows
 //! from a user-selected non-managed session into Starcom's managed session.
 
-use std::{collections, io, time};
+use std::{collections, io, thread, time};
 
 use anyhow::Context;
 
 use crate::{command, core, inspect, ssh};
 
 const MAX_OUTPUT: usize = 64 * 1024;
+/// How long to wait after EOF for the remote exit status. OpenSSH sends it
+/// right after EOF; a server that never sends one falls back to stderr.
+const EXIT_GRACE: time::Duration = time::Duration::from_millis(500);
+const EXIT_POLL: time::Duration = time::Duration::from_millis(5);
 const MAX_WINDOWS: usize = 256;
 const MAX_SESSIONS: usize = 256;
 pub const MANAGED_SESSION: &str = "starcom";
@@ -396,15 +400,54 @@ fn run(options: &ssh::Options, wire: &str) -> anyhow::Result<String> {
             channel.wait(deadline)?;
         }
     }
-    if stdout.is_empty() && !stderr.is_empty() {
-        let detail: String = String::from_utf8_lossy(&stderr)
+    // EOF comes before exit-status on the wire. Reading still drives the
+    // connection, so poll briefly for the status instead of guessing.
+    let grace = deadline.min(time::Instant::now() + EXIT_GRACE);
+    while channel.exit().is_none() && time::Instant::now() < grace {
+        match io::Read::read(&mut channel, &mut buffer) {
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(error).context("read remote exit status"),
+        }
+        if channel.exit().is_none() {
+            thread::sleep(EXIT_POLL);
+        }
+    }
+    finish(channel.exit(), stdout, &stderr)
+}
+
+/// A tmux command list stops at its first failing command and exits non-zero,
+/// even after an earlier command printed something. Without a status (a
+/// server that sends none), stderr with no stdout is the only sign of failure.
+fn finish(
+    exit: Option<&ssh::ChannelExit>,
+    stdout: Vec<u8>,
+    stderr: &[u8],
+) -> anyhow::Result<String> {
+    let detail = || -> String {
+        String::from_utf8_lossy(stderr)
             .chars()
             .take(512)
             .collect::<String>()
             .escape_debug()
-            .to_string();
-        anyhow::bail!("tmux reported: {detail}");
-    }
+            .to_string()
+    };
+    let failed = match exit {
+        None => stdout.is_empty() && !stderr.is_empty(),
+        Some(exit) => match *exit {
+            ssh::ChannelExit::Status(0) => false,
+            _ if !stderr.is_empty() => true,
+            ssh::ChannelExit::Status(code) => anyhow::bail!("tmux exited with status {code}"),
+            ssh::ChannelExit::Signal(ref signal) => {
+                anyhow::bail!("tmux was killed by signal {}", signal.escape_debug())
+            }
+        },
+    };
+    anyhow::ensure!(!failed, "tmux reported: {}", detail());
     String::from_utf8(stdout).context("remote output is not UTF-8")
 }
 
@@ -550,6 +593,41 @@ mod tests {
         assert_eq!(listing.other[0].windows[1].index, 2);
         assert_eq!(listing.other[0].describe_panes(), "1 pane + 1 pane");
         assert_eq!(parse("").unwrap(), Listing::default());
+    }
+
+    #[test]
+    fn the_exit_status_decides_failure_when_the_server_sends_one() {
+        let ok = |exit: Option<ssh::ChannelExit>, stdout: &str, stderr: &str| {
+            finish(exit.as_ref(), stdout.as_bytes().to_vec(), stderr.as_bytes()).is_ok()
+        };
+        // A command list printed a listing, then a later command failed.
+        assert!(!ok(
+            Some(ssh::ChannelExit::Status(1)),
+            "$0|work\n",
+            "can't find window: 7\n"
+        ));
+        assert!(!ok(Some(ssh::ChannelExit::Status(127)), "", ""));
+        assert!(!ok(Some(ssh::ChannelExit::Signal("KILL".into())), "", ""));
+        // A login script's warning does not fail a command that succeeded.
+        assert!(ok(
+            Some(ssh::ChannelExit::Status(0)),
+            "",
+            "bash: warning: setlocale: LC_ALL\n"
+        ));
+        // No status: only stderr without stdout is a failure, as before.
+        assert!(!ok(
+            None,
+            "",
+            "no server running on /tmp/tmux-1000/default\n"
+        ));
+        assert!(ok(None, "$0|work\n", "noise\n"));
+        let error = finish(
+            Some(&ssh::ChannelExit::Status(1)),
+            Vec::new(),
+            b"no server running on /tmp/tmux-1000/default\n",
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("no server running"));
     }
 
     #[test]
