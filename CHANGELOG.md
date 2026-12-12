@@ -80,6 +80,10 @@
 - When a Starcom command ended the attached tmux session and tmux's exit
   arrived together with the command's reply, the exit is reported instead of
   being taken for a dropped connection and retried.
+- A dropped connection is retried even when a login script once printed
+  tmux's "no server running" to stderr. Only stderr since the last completed
+  command now explains a failure, and a long session no longer fails once
+  64 KiB of stderr has accumulated.
 - Enter in the new-session field creates that window, the same as clicking
   **Create**.
 - Creating a session refuses a name that already exists on that server. Each

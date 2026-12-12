@@ -118,6 +118,8 @@ pub(crate) struct PaneMove {
 pub struct Inspector {
     channel: ssh::Channel,
     control: control::Control,
+    /// Remote stderr since the last completed request; it explains the next
+    /// failure and is cleared by the next success.
     stderr: Vec<u8>,
     input_buffer_prefix: Option<String>,
     input_sequence: u64,
@@ -696,6 +698,20 @@ impl Inspector {
     }
 
     fn exchange_with_timeout(
+        &mut self,
+        wire: &str,
+        reply_count: usize,
+        timeout: time::Duration,
+    ) -> anyhow::Result<Batch> {
+        let batch = self.exchange_once(wire, reply_count, timeout)?;
+        // Older stderr (a login script's `tmux ls` printing "no server
+        // running", say) must not explain a later failure: that text narrows
+        // a transport loss to a server exit, which is not retried.
+        self.stderr.clear();
+        Ok(batch)
+    }
+
+    fn exchange_once(
         &mut self,
         wire: &str,
         reply_count: usize,
