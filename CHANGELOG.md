@@ -77,6 +77,9 @@
   half lines scrolled a whole line.
 - Copying a pane with nothing selected copies the rows on display. Scrolled
   back into history, it used to copy the live screen instead.
+- Output arriving during a long drag-selection is no longer cut off after
+  1 MiB, which left the pane wrong until its next refresh. Past that, the
+  drag sees live output.
 
 ## v0.3.1
 
