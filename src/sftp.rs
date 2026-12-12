@@ -15,6 +15,15 @@ const MAX_FILES: usize = 8;
 /// Files larger than this need an explicit Yes in the transient status overlay.
 pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_NAME: usize = 255;
+/// Writes in flight at once. One at a time made throughput one 32 KiB write
+/// per round trip (320 KiB/s at 100 ms).
+const WRITE_WINDOW: usize = 16;
+/// A transfer fails after this long without an acknowledged step, however
+/// long the whole upload takes.
+const STALL_TIMEOUT: time::Duration = time::Duration::from_secs(60);
+/// Removing partial uploads gets its own short deadline: the failure that
+/// caused it may have been the stall deadline itself.
+const CLEANUP_TIMEOUT: time::Duration = time::Duration::from_secs(10);
 
 /// Bytes written so far for the file currently being uploaded.
 pub struct Progress<'a> {
@@ -69,7 +78,7 @@ pub(crate) fn put_files_while(
 
     let mut options = options.clone();
     options.timeout = options.timeout.max(time::Duration::from_secs(30));
-    let deadline = time::Instant::now() + time::Duration::from_secs(300);
+    let deadline = time::Instant::now() + STALL_TIMEOUT;
     ensure_running(&mut keep_going)?;
     let channel = ssh::Connection::connect(&options)?.subsystem("sftp")?;
     let mut session = Session::new(channel, deadline);
@@ -123,6 +132,7 @@ pub(crate) fn put_files_while(
     if let Err(error) = upload {
         // The UI pastes an entire batch or none of it. Best-effort removal
         // avoids leaving earlier files behind when a later file fails.
+        session.deadline = time::Instant::now() + CLEANUP_TIMEOUT;
         for path in remote.iter().rev() {
             let _ = session.remove(path);
         }
@@ -218,10 +228,54 @@ fn blocked(error: &io::Error) -> bool {
     )
 }
 
+/// Writes sent and not yet answered. A server may answer them out of order,
+/// so each reply is matched by its request id.
+#[derive(Default)]
+struct Writes {
+    in_flight: Vec<(u32, u64)>,
+    acknowledged: u64,
+}
+
+impl Writes {
+    fn sent(&mut self, id: u32, len: u64) {
+        self.in_flight.push((id, len));
+    }
+
+    fn len(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.in_flight.is_empty()
+    }
+
+    fn acknowledge(&mut self, event: Event, remote: &str) -> anyhow::Result<()> {
+        let id = match event {
+            Event::Status(sunset_sftp::protocol::StatusCode::SSH_FX_OK, id) => id,
+            Event::Status(code, _) => anyhow::bail!("SFTP write {remote}: {code}"),
+            other => anyhow::bail!("SFTP write {remote}: unexpected {other}"),
+        };
+        let index = self
+            .in_flight
+            .iter()
+            .position(|&(sent, _)| sent == id)
+            .context("SFTP answered a write that was not sent")?;
+        self.acknowledged += self.in_flight.swap_remove(index).1;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Wait {
+    Block,
+    Poll,
+}
+
 enum Event {
     Version,
     Handle(Vec<u8>),
-    Status(sunset_sftp::protocol::StatusCode),
+    /// The status and the id of the request it answers.
+    Status(sunset_sftp::protocol::StatusCode, u32),
     NameStart(u32),
     Name(Vec<u8>),
     NameEnd,
@@ -232,7 +286,7 @@ impl std::fmt::Display for Event {
         match self {
             Self::Version => f.write_str("version"),
             Self::Handle(_) => f.write_str("handle"),
-            Self::Status(code) => write!(f, "status {code}"),
+            Self::Status(code, _) => write!(f, "status {code}"),
             Self::NameStart(_) => f.write_str("name-start"),
             Self::Name(_) => f.write_str("name"),
             Self::NameEnd => f.write_str("name-end"),
@@ -315,7 +369,18 @@ impl Session {
         }
     }
 
+    /// An acknowledged step: the stall deadline starts over.
+    fn progressed(&mut self) {
+        self.deadline = time::Instant::now() + STALL_TIMEOUT;
+    }
+
     fn event(&mut self) -> anyhow::Result<Event> {
+        self.next_event(Wait::Block)?
+            .ok_or_else(|| anyhow::anyhow!("SFTP event disappeared"))
+    }
+
+    /// `Wait::Poll` returns `None` instead of waiting for the network.
+    fn next_event(&mut self, wait: Wait) -> anyhow::Result<Option<Event>> {
         let mut incoming = [0; 8192];
         while !self.sftp.has_event() {
             self.remaining()?;
@@ -353,6 +418,9 @@ impl Session {
                     }
                 }
                 Err(error) if blocked(&error) => {
+                    if wait == Wait::Poll {
+                        return Ok(None);
+                    }
                     self.channel
                         .wait(self.deadline)
                         .context("wait to read SFTP")?;
@@ -360,7 +428,7 @@ impl Session {
                 Err(error) => return Err(error).context("read SFTP"),
             }
         }
-        Ok(
+        Ok(Some(
             match self
                 .sftp
                 .event()
@@ -370,7 +438,9 @@ impl Session {
                 sunset_sftp::client::SftpEvent::Handle { handle, .. } => {
                     Event::Handle(handle.to_vec())
                 }
-                sunset_sftp::client::SftpEvent::Status { code, .. } => Event::Status(code),
+                sunset_sftp::client::SftpEvent::Status { id, code, .. } => {
+                    Event::Status(code, id.0)
+                }
                 sunset_sftp::client::SftpEvent::NameStart { count, .. } => Event::NameStart(count),
                 sunset_sftp::client::SftpEvent::Name { filename, .. } => {
                     Event::Name(filename.to_vec())
@@ -378,13 +448,13 @@ impl Session {
                 sunset_sftp::client::SftpEvent::NameEnd { .. } => Event::NameEnd,
                 other => anyhow::bail!("unexpected SFTP event {other:?}"),
             },
-        )
+        ))
     }
 
     fn realpath(&mut self) -> anyhow::Result<String> {
         match self.event()? {
             Event::NameStart(count) if count >= 1 => {}
-            Event::Status(code) => anyhow::bail!("SFTP realpath failed: {code}"),
+            Event::Status(code, _) => anyhow::bail!("SFTP realpath failed: {code}"),
             other => anyhow::bail!("SFTP realpath: unexpected {other}"),
         }
         let name = match self.event()? {
@@ -420,41 +490,60 @@ impl Session {
         self.send(&[])?;
         let handle = match self.event()? {
             Event::Handle(handle) => handle,
-            Event::Status(code) => anyhow::bail!("SFTP open {remote}: {code}"),
+            Event::Status(code, _) => anyhow::bail!("SFTP open {remote}: {code}"),
             other => anyhow::bail!("SFTP open {remote}: unexpected {other}"),
         };
 
+        self.progressed();
         let result = (|| {
             let mut file =
                 fs::File::open(local).with_context(|| format!("open {}", local.display()))?;
             let mut buffer = vec![0; sunset_sftp::client::MAX_WRITE_LEN as usize];
             let mut offset = 0u64;
+            let mut writes = Writes::default();
+            let mut finished = false;
             loop {
                 ensure_running(keep_going)?;
+                // Take replies that already arrived, so a full window never
+                // waits behind input nobody read.
+                while !writes.is_empty()
+                    && let Some(event) = self.next_event(Wait::Poll)?
+                {
+                    writes.acknowledge(event, remote)?;
+                    self.progressed();
+                    on_progress(writes.acknowledged);
+                }
+                if finished || writes.len() >= WRITE_WINDOW {
+                    if writes.is_empty() {
+                        break;
+                    }
+                    let event = self.event()?;
+                    writes.acknowledge(event, remote)?;
+                    self.progressed();
+                    on_progress(writes.acknowledged);
+                    continue;
+                }
                 let count = io::Read::read(&mut file, &mut buffer)
                     .with_context(|| format!("read {}", local.display()))?;
                 if count == 0 {
-                    break;
+                    finished = true;
+                    continue;
                 }
                 anyhow::ensure!(
                     offset.saturating_add(count as u64) <= expected,
                     "{} changed size while it was being uploaded",
                     local.display()
                 );
-                self.sftp
+                let id = self
+                    .sftp
                     .write(&handle, offset, count)
                     .map_err(|error| anyhow::anyhow!("{error}"))?;
                 self.send(&buffer[..count])?;
-                match self.event()? {
-                    Event::Status(sunset_sftp::protocol::StatusCode::SSH_FX_OK) => {}
-                    Event::Status(code) => anyhow::bail!("SFTP write {remote}: {code}"),
-                    other => anyhow::bail!("SFTP write {remote}: unexpected {other}"),
-                }
                 offset += count as u64;
-                on_progress(offset);
+                writes.sent(id.0, count as u64);
             }
             anyhow::ensure!(
-                offset == expected,
+                offset == expected && writes.acknowledged == expected,
                 "{} changed size while it was being uploaded",
                 local.display()
             );
@@ -463,13 +552,26 @@ impl Session {
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
             self.send(&[])?;
             match self.event()? {
-                Event::Status(sunset_sftp::protocol::StatusCode::SSH_FX_OK) => Ok(()),
-                Event::Status(code) => anyhow::bail!("SFTP close {remote}: {code}"),
+                Event::Status(sunset_sftp::protocol::StatusCode::SSH_FX_OK, _) => Ok(()),
+                Event::Status(code, _) => anyhow::bail!("SFTP close {remote}: {code}"),
                 other => anyhow::bail!("SFTP close {remote}: unexpected {other}"),
             }
         })();
         if result.is_err() {
-            let _ = self.remove(remote);
+            self.deadline = time::Instant::now() + CLEANUP_TIMEOUT;
+            // Replies to writes still in flight come before the removal's.
+            // A request left half sent cannot be followed by another one;
+            // closing the connection then discards the partial file's handle.
+            let mut drained = self.sftp.output_done();
+            for _ in 0..if drained { self.sftp.outstanding() } else { 0 } {
+                if self.event().is_err() {
+                    drained = false;
+                    break;
+                }
+            }
+            if drained {
+                let _ = self.remove(remote);
+            }
         }
         result
     }
@@ -480,8 +582,8 @@ impl Session {
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         self.send(&[])?;
         match self.event()? {
-            Event::Status(sunset_sftp::protocol::StatusCode::SSH_FX_OK) => Ok(()),
-            Event::Status(code) => anyhow::bail!("SFTP remove {remote}: {code}"),
+            Event::Status(sunset_sftp::protocol::StatusCode::SSH_FX_OK, _) => Ok(()),
+            Event::Status(code, _) => anyhow::bail!("SFTP remove {remote}: {code}"),
             other => anyhow::bail!("SFTP remove {remote}: unexpected {other}"),
         }
     }
@@ -504,6 +606,33 @@ mod tests {
         assert!(remote_file_name(path::Path::new(".")).is_err());
         assert!(remote_file_name(path::Path::new("..")).is_err());
         assert!(remote_file_name(path::Path::new("")).is_err());
+    }
+
+    #[test]
+    fn write_replies_match_by_request_id_in_any_order() {
+        use sunset_sftp::protocol::StatusCode;
+        let mut writes = Writes::default();
+        writes.sent(7, 32);
+        writes.sent(8, 32);
+        writes.sent(9, 5);
+        writes
+            .acknowledge(Event::Status(StatusCode::SSH_FX_OK, 9), "f")
+            .unwrap();
+        assert_eq!((writes.len(), writes.acknowledged), (2, 5));
+        writes
+            .acknowledge(Event::Status(StatusCode::SSH_FX_OK, 7), "f")
+            .unwrap();
+        assert!(
+            writes
+                .acknowledge(Event::Status(StatusCode::SSH_FX_OK, 7), "f")
+                .is_err()
+        );
+        assert!(
+            writes
+                .acknowledge(Event::Status(StatusCode::SSH_FX_FAILURE, 8), "f")
+                .is_err()
+        );
+        assert_eq!(writes.acknowledged, 37);
     }
 
     #[test]

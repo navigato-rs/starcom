@@ -389,7 +389,10 @@ asks **Yes** / **No** in that row instead of being discarded. Switching
 sessions keeps the upload running; Cancel or closing that session stops it.
 Delayed completion never pastes into a replacement pane after a reconnect or
 layout change. The upload uses its own SSH connection, so it cannot stall the
-tmux control channel. On Wayland, Starcom binds `wl_data_device` itself because
+tmux control channel. It keeps up to 16 writes of 32 KiB in flight, and fails
+only after a minute in which the server acknowledged nothing, however long the
+whole transfer takes. A failed or cancelled batch removes the files it already
+wrote. On Wayland, Starcom binds `wl_data_device` itself because
 winit 0.30 does not; the bounded URI-list read runs off the event thread.
 
 The renderer paints only visible history rows. The workspace-wide terminal font
