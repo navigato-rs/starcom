@@ -149,6 +149,11 @@
   total, so a large confirmed upload on a slow link can finish. A cancelled
   upload still removes the files it wrote; one that stalled leaves them in
   the remote temp directory.
+- When an upload's paths cannot be pasted, the session says where the files
+  went until something replaces the message. A session in the background
+  used to announce "Uploaded" and drop the paste if its input queue was full
+  or reconnecting; a changed pane said the paths were not pasted, without
+  them, for five seconds.
 
 ## v0.3.1
 

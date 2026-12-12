@@ -673,6 +673,23 @@ impl DesktopUi {
         self.creating = Some(name);
     }
 
+    /// An upload on `target` that has just finished with these paths.
+    #[cfg(test)]
+    pub(crate) fn upload_finished(&mut self, target: desktop::Target, paths: Vec<String>) {
+        let (sender, events) = sync::mpsc::channel();
+        sender.send(UploadEvent::Done(paths)).unwrap();
+        self.upload = Some(Upload {
+            events,
+            target,
+            cancel: sync::Arc::default(),
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notice_text(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
     #[cfg(test)]
     pub(crate) fn form_connection(&self) -> anyhow::Result<desktop::Connection> {
         self.form.connection()
@@ -2198,7 +2215,7 @@ impl DesktopUi {
         let mut steps: Vec<Step> = Vec::new();
         let connection_epoch = state.epoch();
         if let Some((target, paths)) = self.poll_upload(root.ctx()) {
-            steps.extend(self.complete_upload(state, target, paths));
+            steps.extend(self.complete_upload(state, target, &paths));
         }
         self.sync_option_rows(state);
 
@@ -2707,28 +2724,39 @@ impl DesktopUi {
         &mut self,
         state: &desktop::State,
         target: desktop::Target,
-        paths: Vec<String>,
+        paths: &[String],
     ) -> Vec<Step> {
         let n = paths.len();
         let label = if n == 1 { "file" } else { "files" };
         if state.target(target.pane()) != Some(target) {
-            self.notice = Some(format!(
-                "Uploaded {n} {label}, but the original pane changed; paths were not pasted."
-            ));
-            self.notice_until = Some(time::Instant::now() + time::Duration::from_secs(5));
+            self.upload_not_pasted(paths, "the original pane changed");
             return Vec::new();
         }
         self.notice = Some(format!("Uploaded {n} {label}."));
         self.notice_until = Some(time::Instant::now() + time::Duration::from_secs(3));
-        match paste_remote_paths(&paths)
+        match paste_remote_paths(paths)
             .and_then(|text| terminal_input::Paste::new(&text).map_err(anyhow::Error::from))
         {
             Ok(paste) => vec![Step::Send(target, terminal_input::Action::Paste(paste))],
             Err(error) => {
-                self.notice = Some(error.to_string());
+                self.upload_not_pasted(paths, &error.to_string());
                 Vec::new()
             }
         }
+    }
+
+    /// The files are on the server but their paths were not pasted: say
+    /// where they went, and keep saying it until something replaces it, since
+    /// the tab may not be on screen.
+    pub(crate) fn upload_not_pasted(&mut self, paths: &[String], reason: &str) {
+        let mut uploaded = paths.join(" ");
+        if uploaded.chars().count() > 200 {
+            uploaded = uploaded.chars().take(199).chain(['…']).collect();
+        }
+        self.notice = Some(format!(
+            "Uploaded to {uploaded}, but the paths were not pasted: {reason}."
+        ));
+        self.notice_until = None;
     }
 
     /// Keyboard copy prefers a live selection and otherwise copies the visible
@@ -4784,6 +4812,20 @@ mod tests {
             "the paste request and the keystrokes must both survive, in order"
         );
         assert!(ui.notice.is_none(), "nothing should have been dropped");
+    }
+
+    #[test]
+    fn an_upload_whose_pane_changed_says_where_the_files_went() {
+        let (_ctx, mut ui, mut state, _pane, target) = focus_demo_pane();
+        state.generation += 1;
+        let paths = ["/tmp/starcom-1-0-notes.txt".to_owned()];
+        assert!(ui.complete_upload(&state, target, &paths).is_empty());
+        let notice = ui.notice.as_deref().unwrap();
+        assert!(
+            notice.contains("/tmp/starcom-1-0-notes.txt") && notice.contains("pane changed"),
+            "{notice}"
+        );
+        assert!(ui.notice_until.is_none(), "it stays until replaced");
     }
 
     #[test]

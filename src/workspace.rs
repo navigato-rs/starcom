@@ -1941,8 +1941,12 @@ impl Workspace {
             } else {
                 continue;
             };
-            let steps = tab.ui.complete_upload(&tab.client.lock(), target, paths);
-            let _ = submit_frame(tab, steps, &mut || None);
+            let steps = tab.ui.complete_upload(&tab.client.lock(), target, &paths);
+            // A full input queue or a reconnect must not lose the paths after
+            // "Uploaded" was announced: say where the files went instead.
+            if let Err(error) = submit_frame(tab, steps, &mut || None) {
+                tab.ui.upload_not_pasted(&paths, &format!("{error:#}"));
+            }
         }
     }
 
@@ -2385,6 +2389,45 @@ mod tests {
         assert!(
             workspace.tabs[0].ui.terminal_focused(&ctx),
             "closing the dialog gives the keyboard back to the terminal"
+        );
+    }
+
+    #[test]
+    fn a_hidden_tabs_upload_names_its_paths_when_input_is_refused() {
+        let mut workspace = Workspace::new(sync::Arc::new(|| {}), desktop::Startup::Demo).unwrap();
+        let tab = &mut workspace.tabs[0];
+        *tab.client.lock() = desktop::State::interactive_demo().unwrap();
+        let pane = *tab
+            .client
+            .lock()
+            .view
+            .as_ref()
+            .unwrap()
+            .panes()
+            .keys()
+            .next()
+            .unwrap();
+        let target = tab.client.target(pane).unwrap();
+        // The input queue is full, so the paste of the paths is refused.
+        let mut refused = false;
+        for _ in 0..100_000 {
+            if tab
+                .client
+                .submit(target, crate::input::Action::Bytes(b"x".to_vec()))
+                .is_err()
+            {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused);
+        tab.ui
+            .upload_finished(target, vec!["/tmp/starcom-1-0-notes.txt".to_owned()]);
+        workspace.pump_hidden_uploads(&egui::Context::default(), None);
+        let notice = workspace.tabs[0].ui.notice_text().unwrap();
+        assert!(
+            notice.contains("/tmp/starcom-1-0-notes.txt") && notice.contains("not pasted"),
+            "{notice}"
         );
     }
 
