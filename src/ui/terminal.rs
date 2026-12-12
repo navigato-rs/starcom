@@ -167,6 +167,18 @@ fn wheel_ticks(remainder: &mut f32, delta: f32) -> i32 {
     ticks
 }
 
+/// High-resolution wheels report fractions of a line per event. Rounding each
+/// one lost quarter lines entirely and turned half lines into whole ones, so
+/// every unit feeds the same accumulator.
+fn unit_wheel_ticks(remainder: &mut f32, unit: egui::MouseWheelUnit, delta: f32) -> i32 {
+    let points = match unit {
+        egui::MouseWheelUnit::Point => delta,
+        egui::MouseWheelUnit::Line => delta * WHEEL_LINE,
+        egui::MouseWheelUnit::Page => delta * 8.0 * WHEEL_LINE,
+    };
+    wheel_ticks(remainder, points)
+}
+
 /// One mouse-wheel notch is one remote tick. `smooth_scroll_delta` alone
 /// undershoots discrete wheels (a notch is often < `WHEEL_LINE` points).
 fn app_wheel_ticks(ui: &egui::Ui, remainder: &mut f32) -> i32 {
@@ -185,13 +197,7 @@ fn app_wheel_ticks(ui: &egui::Ui, remainder: &mut f32) -> i32 {
             if modifiers.shift {
                 continue;
             }
-            match unit {
-                egui::MouseWheelUnit::Line => ticks += delta.y.round() as i32,
-                egui::MouseWheelUnit::Page => ticks += (delta.y * 8.0).round() as i32,
-                egui::MouseWheelUnit::Point => {
-                    ticks += wheel_ticks(remainder, delta.y);
-                }
-            }
+            ticks += unit_wheel_ticks(remainder, *unit, delta.y);
         }
     });
     ticks.clamp(-8, 8)
@@ -1241,6 +1247,29 @@ mod tests {
         assert_eq!(wheel_ticks(&mut remainder, -20.0), -1);
         assert_eq!(remainder, 0.0);
         assert_eq!(wheel_ticks(&mut remainder, 80.0), 4);
+    }
+
+    #[test]
+    fn fractional_line_deltas_add_up_to_whole_ticks() {
+        let mut remainder = 0.0;
+        let line = egui::MouseWheelUnit::Line;
+        let quarters: Vec<_> = (0..8)
+            .map(|_| unit_wheel_ticks(&mut remainder, line, 0.25))
+            .collect();
+        assert_eq!(quarters, [0, 0, 0, 1, 0, 0, 0, 1]);
+        remainder = 0.0;
+        assert_eq!(
+            unit_wheel_ticks(&mut remainder, line, 0.5),
+            0,
+            "half a line is not one"
+        );
+        assert_eq!(unit_wheel_ticks(&mut remainder, line, 0.5), 1);
+        remainder = 0.0;
+        assert_eq!(unit_wheel_ticks(&mut remainder, line, -1.0), -1);
+        assert_eq!(
+            unit_wheel_ticks(&mut remainder, egui::MouseWheelUnit::Page, 1.0),
+            8
+        );
     }
 
     #[test]

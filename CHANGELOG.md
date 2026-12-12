@@ -97,6 +97,9 @@
   snapshot also exceeded the 128-command queue and failed at 32 itself.
 - A failed save of the tab list (a full disk, say) is retried on the next
   change and at exit. It used to stop saving until restart.
+- A high-resolution wheel scrolls a full-screen program smoothly. Fractional
+  line steps were rounded one at a time, so quarter lines never scrolled and
+  half lines scrolled a whole line.
 - Ctrl-Insert copies, matching Shift-Insert's paste. On Windows it used to
   send Ctrl-C to the program, interrupting it.
 - Connecting from **+** to a server whose tabs are reconnecting or red joins
