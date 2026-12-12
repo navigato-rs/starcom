@@ -60,7 +60,9 @@ connecting or reconnecting.
 A Starcom tab is one uniquely named window in the managed tmux session.
 **Create** is disabled when that name is already a managed window or an open
 tab. Each tab keeps its tmux window id, so close and input stay on that window
-when another client reuses the name.
+when another client reuses the name. The id is trusted only on the tmux
+server and session that issued it: after a server restart, which numbers
+windows from `@0` again, a tab follows its unique name instead.
 Double-click a connected tab to rename that tmux window. Enter confirms, Escape
 or clicking away cancels. The new
 name is written to the saved workspace after tmux accepts it, so a restart
@@ -148,7 +150,9 @@ Open tabs are saved to `~/.config/starcom/workspace.conf` (`%APPDATA%\starcom\`
 on Windows, or `$XDG_CONFIG_HOME` where it is set) and reopened next time.
 
 What is saved is where a tab points and how it should connect: destination alias,
-host, user, port, tmux socket, last-used session name, selected window and pane,
+host, user, port, tmux socket, last-used session name, selected window and pane
+with the tmux server and session they belong to (pid, session id, and creation
+time),
 history depth, whether it is interactive, whether it reconnects, an extra
 identity path if you typed one, the global redraw cap (`fps`, default 5), the
 sidebar width (`sidebar-width`, default 184), terminal font size (`font-size`,

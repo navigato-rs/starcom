@@ -114,6 +114,10 @@ pub struct Tab {
     /// reconnect validates them against the new snapshot before using them.
     pub window: Option<u32>,
     pub pane: Option<u32>,
+    /// The tmux server and session those ids came from. A restarted server
+    /// numbers windows from @0 again, so the ids are trusted only while this
+    /// still matches. Empty when unknown.
+    pub instance: String,
     pub port: u16,
     pub identity: String,
     pub known_hosts: String,
@@ -330,6 +334,7 @@ fn tab(fields: &collections::BTreeMap<&str, &str>, version: u32) -> anyhow::Resu
                     | "model"
                     | "window"
                     | "pane"
+                    | "tmux-instance"
                     | "port"
                     | "identity"
                     | "known-hosts"
@@ -380,6 +385,14 @@ fn tab(fields: &collections::BTreeMap<&str, &str>, version: u32) -> anyhow::Resu
         },
         window: id("window")?,
         pane: id("pane")?,
+        instance: {
+            let instance = text("tmux-instance");
+            anyhow::ensure!(
+                instance.len() <= 64 && instance.bytes().all(|b| b.is_ascii_digit() || b == b'-'),
+                "invalid tmux-instance"
+            );
+            instance
+        },
         port: fields
             .get("port")
             .map(|port| port.parse())
@@ -453,6 +466,7 @@ pub fn render(workspace: &Workspace) -> String {
         if let Some(pane) = tab.pane {
             put("pane", &pane.to_string());
         }
+        put("tmux-instance", &tab.instance);
         put("port", &tab.port.to_string());
         put("identity", &tab.identity);
         put("known-hosts", &tab.known_hosts);
@@ -509,6 +523,7 @@ mod tests {
                     legacy: false,
                     window: Some(4),
                     pane: Some(9),
+                    instance: "4242-0-1765400000".into(),
                     port: 2222,
                     identity: "/home/alice/.ssh/id_ed25519".into(),
                     known_hosts: "/home/alice/.ssh/known_hosts".into(),

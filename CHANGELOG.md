@@ -108,6 +108,10 @@
   stream when tmux sends that pane's history.
 - A reconnect attempt that fails before it attaches no longer treats a
   one-pane session as closed and removes its tab.
+- After the tmux server restarts, a tab follows its window name instead of a
+  saved window id, which the new server may have given to another window.
+  The saved workspace records which server and session its ids came from.
+  Recreate on a restarted server binds the new window.
 
 ## v0.3.1
 

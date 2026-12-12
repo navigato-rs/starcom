@@ -1416,6 +1416,12 @@ impl Workspace {
     }
 
     pub fn show(&mut self, root: &mut egui::Ui) -> Action {
+        // Ids from another tmux server go first: a restarted server reuses
+        // window ids, so its closures must not match a tab bound before it.
+        for tab in &mut self.tabs {
+            let state = tab.client.lock();
+            tab.ui.forget_foreign_ids(&state);
+        }
         self.apply_remote_closures();
         if let Err(error) = self.apply_moved_session() {
             self.notice = Some(error.to_string());
@@ -2219,6 +2225,39 @@ mod tests {
         assert_eq!(rename_key_outcome(false, true, true), RenameKey::Cancel);
         assert_eq!(rename_key_outcome(false, false, true), RenameKey::Cancel);
         assert_eq!(rename_key_outcome(false, false, false), RenameKey::Keep);
+    }
+
+    #[test]
+    fn a_restarted_servers_closure_spares_a_tab_bound_on_the_old_server() {
+        let mut workspace = Workspace::new(sync::Arc::new(|| {}), desktop::Startup::Demo).unwrap();
+        let ctx = egui::Context::default();
+        crate::window::configure(&ctx);
+        let screen = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 760.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(screen(), |root| {
+            workspace.show(root);
+        });
+        let tabs = workspace.tabs.len();
+        let window = workspace.tabs[0].ui.current_window().unwrap();
+        {
+            // The server restarted, and its own window with the same id closed.
+            let mut state = workspace.tabs[0].client.lock();
+            state.instance = Some("200-0-5".into());
+            state
+                .view
+                .as_mut()
+                .unwrap()
+                .apply(tmuxctl::Notification::WindowClose(window));
+        }
+        let _ = ctx.run_ui(screen(), |root| {
+            workspace.show(root);
+        });
+        assert_eq!(workspace.tabs.len(), tabs, "the closure was another window");
     }
 
     #[test]

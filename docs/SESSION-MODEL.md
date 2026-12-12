@@ -75,7 +75,10 @@ A logical tab owns:
 
 Window IDs are authoritative within a live tmux server. The saved name is the
 resume target. On reconnect, Starcom validates the saved ID and name against a
-fresh snapshot. A different server/session identity is a replacement. Recreate,
+fresh snapshot. A different server/session identity is a replacement: the
+saved window and pane ids are dropped, because a restarted server numbers
+windows from `@0` again, and the tab follows its unique name. The identity is
+saved with the ids, so this also holds across a Starcom restart. Recreate,
 or a first attach with no saved window id, follows a unique name onto a new
 window id. A tab that already has a window id keeps it after that window
 disappears; Recreate is then the path onto a new window with that name. Tmux
