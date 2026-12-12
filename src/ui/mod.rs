@@ -989,9 +989,7 @@ impl DesktopUi {
                 }
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(error.as_str())
-                            .color(ui.visuals().error_fg_color)
-                            .small(),
+                        egui::RichText::new(error.as_str()).color(ui.visuals().error_fg_color),
                     )
                     .truncate(),
                 )

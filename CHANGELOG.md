@@ -97,6 +97,11 @@
   snapshot also exceeded the 128-command queue and failed at 32 itself.
 - A failed save of the tab list (a full disk, say) is retried on the next
   change and at exit. It used to stop saving until restart.
+- Errors use a lighter red that is easier to read on the dark panels, and
+  the error line in the sidebar footer is no longer in the smallest font.
+  The pane's A and M letters are grey when off instead of an alarming red,
+  and the K letter, which was always green, is gone: the controls only
+  show on the pane that takes keys.
 - A narrow pane shows the controls that fit, maximize first, instead of
   laying the rest over its neighbour, where they also took its clicks.
 - Keys typed just before clicking another pane reach the pane they were

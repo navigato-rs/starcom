@@ -414,8 +414,9 @@ as drawn. Retro curves the glass and lays scanlines, phosphor glow, a little
 flicker, and snow over the existing picture. The tube meets the middle of each
 edge, and the corners outside it are black. Pointer hits follow that curve.
 The star fills while an effect is on.
-The selected pane shows its dimensions and compact A/K/M alternate-screen,
-keyboard-input, and mouse-reporting state directly beneath its split controls.
+The selected pane shows its dimensions and compact A/M alternate-screen and
+mouse-reporting state directly beneath its split controls, green when on and
+grey when off. The controls appear only on the pane that takes keys.
 A fixed-size activity mark appears in a yellow connecting session row without
 changing its dimensions. When a recent small tmux command has finished, its
 round-trip time is shown in the corresponding server header. That is not a
