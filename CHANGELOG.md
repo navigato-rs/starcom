@@ -68,6 +68,9 @@
 - Clicking a pane divider without dragging no longer resizes tmux by a
   column. A divider converts its place to cells from the split's own cell
   count, so pane padding, the gap, and an open Notes editor do not shift it.
+- A `#` in a session name stays literal. tmux expands formats in window and
+  session names, so `fix #Hotfix` became the host name and `#(…)` ran a
+  command on the server.
 - Enter in the new-session field creates that window, the same as clicking
   **Create**.
 - Creating a session refuses a name that already exists on that server. Each

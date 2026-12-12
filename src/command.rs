@@ -90,21 +90,21 @@ impl Command {
     }
 
     pub fn break_pane(pane: tmuxctl::PaneId, name: &crate::core::SessionName) -> Self {
-        let quoted = shell_quote(name.as_str()).expect("SessionName is shell-quotable");
+        let quoted = name_quote(name.as_str()).expect("SessionName is shell-quotable");
         Self(format!(
             "break-pane -d -P -F '#{{window_id}}|#{{q:window_name}}' -n {quoted} -s {pane}\n"
         ))
     }
 
     pub fn new_window(name: &crate::core::SessionName) -> Self {
-        let quoted = shell_quote(name.as_str()).expect("SessionName is shell-quotable");
+        let quoted = name_quote(name.as_str()).expect("SessionName is shell-quotable");
         Self(format!(
             "new-window -d -P -F '#{{window_id}}|#{{q:window_name}}' -n {quoted}\n"
         ))
     }
 
     pub fn rename_window(window: tmuxctl::WindowId, name: &crate::core::SessionName) -> Self {
-        let quoted = shell_quote(name.as_str()).expect("SessionName is shell-quotable");
+        let quoted = name_quote(name.as_str()).expect("SessionName is shell-quotable");
         Self(format!("rename-window -t {window} {quoted}\n"))
     }
 
@@ -176,6 +176,19 @@ impl Command {
 
 /// Quote one value for the remote POSIX shell that runs the exec command.
 /// Rejects control characters outright rather than trying to encode them.
+/// A window or session name written by `new-session -s`, `new-window -n`,
+/// `break-pane -n`, `rename-window`, or `rename-session`. tmux expands formats
+/// in those names, so `#H` would become the host name and `#(…)` would run a
+/// command on the server; doubling every `#` keeps the name literal. A `-t`
+/// target is not expanded and takes the plain [`shell_quote`].
+pub(crate) fn name_quote(name: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        name.len() <= 4096,
+        "value cannot be placed in a remote command"
+    );
+    shell_quote(&name.replace('#', "##"))
+}
+
 pub(crate) fn shell_quote(value: &str) -> anyhow::Result<String> {
     anyhow::ensure!(
         !value.is_empty() && value.len() <= 4096 && !value.chars().any(char::is_control),
@@ -272,6 +285,26 @@ mod tests {
         for bad in ["", "a\nb", "a\0b", "a\u{1b}b"] {
             assert!(shell_quote(bad).is_err(), "accepted {bad:?}");
         }
+    }
+
+    #[test]
+    fn names_stay_literal_where_tmux_expands_formats() {
+        // tmux 3.8 turned `-n 'fix #Hotfix'` into the host name plus "otfix",
+        // dropped a lone trailing `#`, and runs `#(…)`.
+        let name = crate::core::SessionName::new("fix #Hotfix #(id) #").unwrap();
+        assert_eq!(
+            Command::new_window(&name).as_str(),
+            "new-window -d -P -F '#{window_id}|#{q:window_name}' -n 'fix ##Hotfix ##(id) ##'\n"
+        );
+        assert_eq!(
+            Command::rename_window(tmuxctl::WindowId(3), &name).as_str(),
+            "rename-window -t @3 'fix ##Hotfix ##(id) ##'\n"
+        );
+        assert!(
+            Command::break_pane(tmuxctl::PaneId(1), &name)
+                .as_str()
+                .contains("-n 'fix ##Hotfix ##(id) ##'")
+        );
     }
 
     #[test]
