@@ -142,6 +142,13 @@
 - Clicking a pane divider without dragging no longer resizes tmux by a
   column. A divider converts its place to cells from the split's own cell
   count, so pane padding, the gap, and an open Notes editor do not shift it.
+- File uploads keep 16 writes in flight instead of waiting for each 32 KiB
+  write's reply. With 50 ms added each way in front of a loopback sshd, a
+  1.2 MB upload through a jump host took 4.3 s instead of 11.5 s. An upload
+  now fails after a minute without progress rather than five minutes in
+  total, so a large confirmed upload on a slow link can finish. A cancelled
+  upload still removes the files it wrote; one that stalled leaves them in
+  the remote temp directory.
 
 ## v0.3.1
 
