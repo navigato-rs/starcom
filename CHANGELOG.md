@@ -97,6 +97,9 @@
   snapshot also exceeded the 128-command queue and failed at 32 itself.
 - A failed save of the tab list (a full disk, say) is retried on the next
   change and at exit. It used to stop saving until restart.
+- Keys typed just before clicking another pane reach the pane they were
+  typed into. When the click and the keys landed in one frame, all of them
+  went to the clicked pane.
 - The Settings dialog takes the keyboard from the terminal and gives it back
   when it closes, and pane controls and status messages no longer draw over
   it or take clicks through it. A reconnect while it was open refocused the

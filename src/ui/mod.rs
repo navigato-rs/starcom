@@ -2181,6 +2181,8 @@ impl DesktopUi {
         // this server needs input. Preserve each tab's own read-only promise
         // at the UI boundary.
         let input_ready = self.form.interactive && state.input_ready();
+        // The pane holding keyboard focus before this frame's clicks.
+        let mut typing_from = None;
         if self.restore_focus && self.focused.is_none() {
             self.focused = self.selected;
         }
@@ -2371,6 +2373,7 @@ impl DesktopUi {
                     && self.terminal_focused(ui.ctx())
                     && let Some(pane_id) = self.focused
                 {
+                    typing_from = Some(pane_id);
                     let (events, modifiers) =
                         ui.input(|input| (input.events.clone(), input.modifiers));
                     if events
@@ -2466,29 +2469,47 @@ impl DesktopUi {
             self.selected = Some(pane);
         }
 
-        if input_ready && matches!(action, Action::None) && self.terminal_focused(root.ctx()) {
+        let typing_to = self
+            .terminal_focused(root.ctx())
+            .then_some(self.focused)
+            .flatten();
+        // Focus that left the terminals takes the whole frame's keys with it:
+        // an egui text field reads every event of the frame it was clicked in.
+        if input_ready && matches!(action, Action::None) && typing_to.is_some() {
             let (events, modifiers) = root.input(|input| (input.events.clone(), input.modifiers));
-            let target = self.focused.and_then(|pane| state.target(pane));
-            if let Some(target) = target {
-                for event in &events {
-                    match input::translate(event, modifiers) {
-                        Ok(Some(input::Event::Input(actions))) => {
-                            steps.extend(
-                                actions.into_iter().map(|action| Step::Send(target, action)),
-                            );
-                        }
-                        Ok(Some(input::Event::Copy)) => self.copy_pane(root.ctx(), state),
-                        Ok(Some(input::Event::Paste(paste))) => {
-                            steps.push(Step::Send(target, terminal_input::Action::Paste(paste)));
-                        }
-                        // Keeps its place in the frame; the clipboard read that
-                        // resolves it happens outside this closure.
-                        Ok(Some(input::Event::RequestPaste)) => {
-                            steps.push(Step::RequestPaste(target))
-                        }
-                        Ok(None) => {}
-                        Err(error) => self.notice = Some(error.to_string()),
+            // A click that moved focus this frame splits its events: keys
+            // before the first button event were typed where focus was then
+            // (perhaps nowhere), not into the pane just clicked.
+            let split = if typing_from == typing_to {
+                0
+            } else {
+                events
+                    .iter()
+                    .position(|event| matches!(event, egui::Event::PointerButton { .. }))
+                    .unwrap_or(0)
+            };
+            for (index, event) in events.iter().enumerate() {
+                let pane = if index < split {
+                    typing_from
+                } else {
+                    typing_to
+                };
+                let Some(target) = pane.and_then(|pane| state.target(pane)) else {
+                    continue;
+                };
+                match input::translate(event, modifiers) {
+                    Ok(Some(input::Event::Input(actions))) => {
+                        steps.extend(actions.into_iter().map(|action| Step::Send(target, action)));
                     }
+                    Ok(Some(input::Event::Copy)) => self.copy_pane(root.ctx(), state, pane),
+                    Ok(Some(input::Event::Paste(paste))) => {
+                        steps.push(Step::Send(target, terminal_input::Action::Paste(paste)));
+                    }
+                    // Keeps its place in the frame; the clipboard read that
+                    // resolves it happens outside this closure.
+                    Ok(Some(input::Event::RequestPaste)) => steps.push(Step::RequestPaste(target)),
+                    Ok(None) => {}
+                    Err(error) => self.notice = Some(error.to_string()),
                 }
             }
         }
@@ -2741,8 +2762,13 @@ impl DesktopUi {
 
     /// Keyboard copy prefers a live selection and otherwise copies the visible
     /// pane.
-    fn copy_pane(&mut self, ctx: &egui::Context, state: &mut desktop::State) {
-        let Some(id) = self.focused else {
+    fn copy_pane(
+        &mut self,
+        ctx: &egui::Context,
+        state: &mut desktop::State,
+        pane: Option<tmuxctl::PaneId>,
+    ) {
+        let Some(id) = pane else {
             self.notice = Some("Click a pane first.".to_owned());
             self.notice_until = None;
             return;
@@ -4747,6 +4773,61 @@ mod tests {
             "the pane must hold focus or this test proves nothing"
         );
         (ctx, ui, state, pane, target)
+    }
+
+    /// Keys typed before a click on another pane, in the frame that moves
+    /// focus, belong to the pane that had focus when they were typed.
+    #[test]
+    fn keys_before_a_click_stay_with_the_pane_they_were_typed_into() {
+        let (ctx, mut ui, mut state, _pane, target) = focus_demo_pane();
+        let other = tmuxctl::PaneId(1);
+        let other_target = state.target(other).expect("second demo pane");
+        let center = ui.pane_ui[&other].rect.center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frame = |events| egui::RawInput {
+            events,
+            ..screen_input()
+        };
+        let _ = ctx.run_ui(
+            frame(vec![egui::Event::PointerMoved(center), button(true)]),
+            |root| {
+                ui.show(root, &mut state);
+            },
+        );
+        let mut action = Action::None;
+        let _ = ctx.run_ui(
+            frame(vec![
+                egui::Event::Text("b".into()),
+                button(false),
+                egui::Event::Text("c".into()),
+            ]),
+            |root| {
+                action = ui.show(root, &mut state);
+            },
+        );
+        assert!(ui.terminal_focused(&ctx));
+        assert_eq!(ui.focused, Some(other), "the click moved focus");
+        let Action::Frame(steps) = action else {
+            panic!("typing produced no frame");
+        };
+        let typed: Vec<_> = steps
+            .iter()
+            .filter_map(|step| match *step {
+                Step::Send(to, terminal_input::Action::Bytes(ref bytes)) => {
+                    Some((to, bytes.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            typed,
+            [(target, b"b".to_vec()), (other_target, b"c".to_vec())]
+        );
     }
 
     /// A frame that produces a paste request AND keystrokes must deliver both,
