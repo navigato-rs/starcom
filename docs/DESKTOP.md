@@ -78,8 +78,9 @@ the selected tmux window. Opening it inverts the notebook. A nonzero count is
 shown in the corner of the collapsed icon; an empty session shows no digit.
 The editor grows upward from the bottom by exactly the rows it needs, up to
 the space needed to keep the terminal usable; larger sets scroll. This local
-editor leaves the remote tmux client size and pane layout unchanged. Each row
-has a name, value, and delete button; the first empty row creates another note.
+editor leaves the remote tmux client size and pane layout unchanged, so the
+terminal above it hides whole rows at its top (scroll up to see them) rather
+than cutting a row in half. Each row has a name, value, and delete button; the first empty row creates another note.
 The `@` prefix is implicit. Starcom accepts a nonempty name of up to 64 ASCII
 letters, digits, dots, underscores, and hyphens; spaces and other characters
 are dropped while typing. Values are single-line, control-free text up to 4096

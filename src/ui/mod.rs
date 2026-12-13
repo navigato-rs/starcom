@@ -2383,6 +2383,11 @@ impl DesktopUi {
                 {
                     let generation = self.generation;
                     let font_size = self.font_size;
+                    let fit = if self.option_panel_height > 0.0 {
+                        terminal::TipFit::WholeRows
+                    } else {
+                        terminal::TipFit::Bottom
+                    };
                     let pane_ui = &mut self.pane_ui;
                     let zoomed = self.zoomed_windows.contains(&id);
                     let focused = &mut self.focused;
@@ -2431,6 +2436,7 @@ impl DesktopUi {
                                         state.phase,
                                         desktop::Phase::Watching | desktop::Phase::Demo
                                     ),
+                                    fit,
                                 );
                                 pane_events
                                     .extend(events.into_iter().map(|action| (pane_id, action)));
