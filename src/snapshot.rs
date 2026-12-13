@@ -506,7 +506,11 @@ impl View {
         self.status
     }
     pub fn disconnect(&mut self) {
-        // A transport drop leaves each window's activity clock where it was.
+        // Repaint the frozen view. Activity is `output_seq`, which a
+        // transport drop leaves where it was.
+        if self.status != Status::Disconnected {
+            self.bump_all();
+        }
         self.status = Status::Disconnected;
     }
 
@@ -1045,12 +1049,12 @@ mod tests {
             view.panes()[&tmuxctl::PaneId(1)].terminal.screen_lines()[0],
             "before"
         );
-        let seq_after_add = view.window_display_seq(tmuxctl::WindowId(2));
+        let output = view.window_output_seq(tmuxctl::WindowId(2));
         view.apply(tmuxctl::Notification::Exit(None));
         assert_eq!(view.status(), Status::Disconnected);
         assert_eq!(
-            view.window_display_seq(tmuxctl::WindowId(2)),
-            seq_after_add,
+            view.window_output_seq(tmuxctl::WindowId(2)),
+            output,
             "a transport drop does not count as new output"
         );
     }
@@ -1201,6 +1205,34 @@ mod tests {
 
         assert_eq!(replacement.window_display_seq(tmuxctl::WindowId(2)), 1);
         assert_eq!(replacement.window_display_seq(tmuxctl::WindowId(3)), 1);
+        assert_eq!(replacement.window_output_seq(tmuxctl::WindowId(2)), 1);
+        assert_eq!(replacement.window_output_seq(tmuxctl::WindowId(3)), 1);
+    }
+
+    #[test]
+    fn only_pane_output_moves_a_windows_age() {
+        let first = Pane::restore(state(12, 3), &lines(&["", "", ""]), &[], &[], 0).unwrap();
+        let mut second_state = state(12, 3);
+        second_state.pane = tmuxctl::PaneId(2);
+        second_state.window = tmuxctl::WindowId(3);
+        let second = Pane::restore(second_state, &lines(&["", "", ""]), &[], &[], 0).unwrap();
+        let windows = collections::BTreeMap::from([
+            (tmuxctl::WindowId(2), "work".to_owned()),
+            (tmuxctl::WindowId(3), "build".to_owned()),
+        ]);
+        let mut view =
+            View::new_named(tmuxctl::SessionId(0), vec![first, second], windows).unwrap();
+        let display = view.window_display_seq(tmuxctl::WindowId(3));
+        // A notification tmuxctl does not type forces a resync of every window.
+        view.apply(tmuxctl::Notification::Unknown("%message hello".to_owned()));
+        assert_ne!(view.window_display_seq(tmuxctl::WindowId(3)), display);
+        view.disconnect();
+        assert_eq!(view.window_output_seq(tmuxctl::WindowId(2)), 0);
+        assert_eq!(
+            view.window_output_seq(tmuxctl::WindowId(3)),
+            0,
+            "a resync and a disconnect repaint but do not age a window"
+        );
     }
 
     #[test]
