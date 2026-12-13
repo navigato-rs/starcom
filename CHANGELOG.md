@@ -101,6 +101,9 @@
   to learn that a selection exists (0.4 ms per frame for a 130 KB selection
   in a release build), and the link under the pointer is looked up only when
   a click or drag starts, not on every pane every frame.
+- Choosing another host on **+** stops the previous host's lookup before it
+  runs anything there. It used to finish in the background, including on a
+  host still connecting after you moved on.
 
 ## v0.3.1
 

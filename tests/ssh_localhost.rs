@@ -595,6 +595,30 @@ fn discovery_never_starts_a_server_and_creation_is_explicit() {
         "listing sessions started a tmux server on a socket that had none"
     );
 
+    // A listing the user moved away from stops once it has connected, before
+    // anything runs on the host.
+    let asked = std::cell::Cell::new(0);
+    let superseded = sessions::discover_while(&options(), socket.to_str(), &|| {
+        asked.set(asked.get() + 1);
+        asked.get() == 1
+    })
+    .unwrap_err();
+    assert!(
+        format!("{superseded:#}").contains("superseded"),
+        "{superseded:#}"
+    );
+    assert_eq!(
+        asked.get(),
+        2,
+        "it connected, then stopped before the command"
+    );
+    assert!(
+        !sessions::discover_while(&options(), socket.to_str(), &|| true)
+            .unwrap()
+            .managed
+            .is_empty()
+    );
+
     // Creating is the one path allowed to start a server, and it does not attach.
     let created = core::SessionName::new("starcom-created").unwrap();
     sessions::create(
