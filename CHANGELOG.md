@@ -106,6 +106,8 @@
   host still connecting after you moved on.
 - A pane line that reads `%end` or `%error: …` no longer breaks the control
   stream when tmux sends that pane's history.
+- A reconnect attempt that fails before it attaches no longer treats a
+  one-pane session as closed and removes its tab.
 
 ## v0.3.1
 

@@ -1084,6 +1084,11 @@ fn worker_loop(shared: Shared, wake: Wake) {
         let mut backoff = reconnect::Backoff::new(jitter_seed(epoch));
         let mut previous_identity = None;
         loop {
+            let generation = shared
+                .0
+                .lock()
+                .unwrap_or_else(sync::PoisonError::into_inner)
+                .generation;
             let result = watch(
                 &shared,
                 &wake,
@@ -1108,13 +1113,15 @@ fn worker_loop(shared: Shared, wake: Wake) {
                 Ok(Outcome::Ended(failure)) => (failure, failure.summary().to_owned()),
                 Err(error) => {
                     let failure = reconnect::classify(&error);
-                    let session_ended = {
-                        let state = shared
+                    let session_ended = closed_by_failure(
+                        &shared
                             .0
                             .lock()
-                            .unwrap_or_else(sync::PoisonError::into_inner);
-                        state.accepts(epoch) && ended_last_pane(state.view.as_ref(), failure)
-                    };
+                            .unwrap_or_else(sync::PoisonError::into_inner),
+                        epoch,
+                        generation,
+                        failure,
+                    );
                     if session_ended {
                         report_session_closed(&shared, &wake, epoch);
                         break;
@@ -1225,6 +1232,21 @@ fn run_query(shared: Shared, wake: Wake, epoch: u64, query: Query) {
     }
     drop(state);
     wake();
+}
+
+/// The attempt that started at `generation` failed in a way that means its
+/// last pane exited. Only a view this attempt published can say so: while
+/// reattaching, `state.view` is still the previous attachment's frozen view,
+/// and an attach error says nothing about whether its one pane still runs.
+fn closed_by_failure(
+    state: &State,
+    epoch: u64,
+    generation: u64,
+    failure: reconnect::Failure,
+) -> bool {
+    state.accepts(epoch)
+        && state.generation != generation
+        && ended_last_pane(state.view.as_ref(), failure)
 }
 
 fn ended_last_pane(view: Option<&snapshot::View>, failure: reconnect::Failure) -> bool {
@@ -2413,6 +2435,38 @@ mod tests {
         ));
         assert!(!ended_last_pane(
             state.view.as_ref(),
+            reconnect::Failure::Transport
+        ));
+    }
+
+    #[test]
+    fn a_failed_reattach_does_not_close_the_previous_one_pane_session() {
+        let mut state = State::interactive_demo().unwrap();
+        let pane = snapshot::Pane::restore(
+            snapshot::State::parse("%1|@2|12|3|0|0|0|0|0|0|2000|||0|2|1|0|0|0|1|0|0|0|0|0|1|")
+                .unwrap(),
+            &[String::new(), String::new(), String::new()],
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        state.view = Some(snapshot::View::new(tmuxctl::SessionId(0), vec![pane]).unwrap());
+        let epoch = state.epoch();
+        let generation = state.generation;
+        assert!(
+            !closed_by_failure(&state, epoch, generation, reconnect::Failure::Protocol),
+            "the frozen view from the previous attachment stays a red tab"
+        );
+        state.generation += 1;
+        assert!(
+            closed_by_failure(&state, epoch, generation, reconnect::Failure::Protocol),
+            "a one-pane view this attempt published may still end mid-framing"
+        );
+        assert!(!closed_by_failure(
+            &state,
+            epoch,
+            generation,
             reconnect::Failure::Transport
         ));
     }
