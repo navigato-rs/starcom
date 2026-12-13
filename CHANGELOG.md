@@ -154,6 +154,12 @@
   used to announce "Uploaded" and drop the paste if its input queue was full
   or reconnecting; a changed pane said the paths were not pasted, without
   them, for five seconds.
+- A wrapped link stops before a list item or a row that steps back out of
+  its indentation, so a URL that ends near the margin of a narrow pane no
+  longer copies with the next bullet's `-` or `2`.
+- A click copies an `http(s)` URL that stops on `/` beside a sidebar, such as
+  a cost panel printed to the right of a transcript, joining the path on the
+  next row. A path, or a row laid out as a table, keeps to itself.
 
 ## v0.3.1
 

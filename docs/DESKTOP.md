@@ -328,7 +328,9 @@ cell has one, otherwise an `http(s)` URL or absolute path covering the cell
 (including when the link is split across soft-wrapped rows, hard-wrapped
 inside a TUI box, hard-wrapped after `?` or a Grok message clock onto the
 next indented row, or hard-wrapped at column zero after an unfinished `/` or
-`?`),
+`?`; an `http(s)` URL that stops on `/` beside a sidebar's text joins its next
+row too, while a list marker, a row that steps back out of the continuation's
+indentation, or a row with no letter or digit ends it),
 or — for a short underlined "click here to copy" affordance whose OSC 8 tmux
 has stripped — a URL on the same or an adjacent line. A long underlined run is
 treated as content, not a link. Hover shows the destination. A tiny pointer
