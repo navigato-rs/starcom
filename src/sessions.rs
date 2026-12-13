@@ -84,12 +84,23 @@ pub struct Migration {
 /// List every session/window on the selected tmux server. `-N` forbids
 /// starting a server, so a host with no tmux reports an empty listing.
 pub fn discover(options: &ssh::Options, socket: Option<&str>) -> anyhow::Result<Listing> {
+    discover_while(options, socket, &|| true)
+}
+
+/// [`discover`] for the + screen. `keep_going` turns false once the user
+/// picked another host. A connection cannot be interrupted while it
+/// authenticates, but nothing runs on a host nobody is waiting for.
+pub fn discover_while(
+    options: &ssh::Options,
+    socket: Option<&str>,
+    keep_going: &dyn Fn() -> bool,
+) -> anyhow::Result<Listing> {
     let mut wire = tmux(socket, true)?;
     wire.push_str(
         " list-windows -a -F '#{session_id}|#{q:session_name}|#{q:session_group}|\
          #{session_attached}|#{window_index}|#{window_id}|#{q:window_name}|#{window_panes}'",
     );
-    let output = match run(options, &wire) {
+    let output = match run_while(options, &wire, keep_going) {
         Ok(output) => output,
         Err(error) => {
             let detail = format!("{error:#}").to_ascii_lowercase();
@@ -358,8 +369,22 @@ fn command_list(socket: Option<&str>, commands: &[String]) -> anyhow::Result<Str
 /// One bounded, non-PTY command. Separate from the control-mode attachment: it
 /// opens its own connection, runs one command, and closes.
 fn run(options: &ssh::Options, wire: &str) -> anyhow::Result<String> {
+    run_while(options, wire, &|| true)
+}
+
+/// `keep_going` is asked before connecting, before the command runs, and
+/// while its output is read.
+fn run_while(
+    options: &ssh::Options,
+    wire: &str,
+    keep_going: &dyn Fn() -> bool,
+) -> anyhow::Result<String> {
+    let superseded = || anyhow::anyhow!("superseded by another request");
+    anyhow::ensure!(keep_going(), superseded());
     let deadline = time::Instant::now() + options.timeout;
-    let mut channel = ssh::Connection::connect(options)?.exec(wire)?;
+    let connection = ssh::Connection::connect(options)?;
+    anyhow::ensure!(keep_going(), superseded());
+    let mut channel = connection.exec(wire)?;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut buffer = [0; 8192];
@@ -368,6 +393,7 @@ fn run(options: &ssh::Options, wire: &str) -> anyhow::Result<String> {
             time::Instant::now() < deadline,
             "remote tmux command exceeded its deadline"
         );
+        anyhow::ensure!(keep_going(), superseded());
         let mut progressed = false;
         for target in [Stream::Stdout, Stream::Stderr] {
             let read = match target {
@@ -570,6 +596,27 @@ fn parse(output: &str) -> anyhow::Result<Listing> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_superseded_listing_never_connects() {
+        // Nothing listens on the discard port: a connection attempt would
+        // fail differently.
+        let options = ssh::Options {
+            host: "127.0.0.1".to_owned(),
+            port: 9,
+            user: "nobody".to_owned(),
+            known_hosts: std::path::PathBuf::from("/nonexistent/known_hosts"),
+            authentication: ssh::Authentication::identity(std::path::PathBuf::from(
+                "/nonexistent/id_ed25519",
+            )),
+            host_key_alias: None,
+            strict_host_key_checking: ssh::StrictHostKeyChecking::Yes,
+            timeout: time::Duration::from_secs(1),
+            jumps: Vec::new(),
+        };
+        let error = discover_while(&options, None, &|| false).unwrap_err();
+        assert!(format!("{error:#}").contains("superseded"), "{error:#}");
+    }
 
     const LISTING: &str = "$0|starcom||1|0|@3|work|2\n\
                            $1|zork/0||0|0|@4|bash|1\n\
