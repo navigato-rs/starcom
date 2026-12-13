@@ -340,6 +340,14 @@ pub fn decode_escaped(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(decoded)
 }
 
+/// Whether applied output is news from the remote program, or its redraw in
+/// answer to a resize or layout change Starcom just made.
+#[derive(Clone, Copy, PartialEq)]
+enum Activity {
+    Output,
+    Redraw,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Status {
     Watching,
@@ -612,6 +620,17 @@ impl View {
     }
 
     pub fn apply(&mut self, notification: tmuxctl::Notification) {
+        self.apply_as(notification, Activity::Output);
+    }
+
+    /// Apply notifications drained right after Starcom resized the client or
+    /// changed a window's layout. The SIGWINCH redraw repaints the window, but
+    /// the program did not say anything new, so its output count stays.
+    pub(crate) fn apply_redraw(&mut self, notification: tmuxctl::Notification) {
+        self.apply_as(notification, Activity::Redraw);
+    }
+
+    fn apply_as(&mut self, notification: tmuxctl::Notification, activity: Activity) {
         // A detach must remain observable even if a preceding layout change
         // already invalidated the models in this same network read.
         if let tmuxctl::Notification::Exit(ref reason) = notification {
@@ -671,7 +690,9 @@ impl View {
                 };
                 if let Some(window) = changed {
                     self.bump_window(window);
-                    if let Some(seq) = self.window_output_seq.get_mut(&window) {
+                    if activity == Activity::Output
+                        && let Some(seq) = self.window_output_seq.get_mut(&window)
+                    {
                         *seq = seq.wrapping_add(1);
                     }
                 }
@@ -1139,6 +1160,25 @@ mod tests {
         assert_eq!(replacement.window_display_seq(tmuxctl::WindowId(3)), 1);
         assert_eq!(replacement.window_output_seq(tmuxctl::WindowId(2)), 1);
         assert_eq!(replacement.window_output_seq(tmuxctl::WindowId(3)), 1);
+    }
+
+    #[test]
+    fn a_redraw_after_starcoms_resize_repaints_without_counting_as_output() {
+        let pane = Pane::restore(state(12, 3), &lines(&["", "", ""]), &[], &[], 0).unwrap();
+        let mut view = View::new(tmuxctl::SessionId(0), vec![pane]).unwrap();
+        let window = tmuxctl::WindowId(2);
+        view.apply(tmuxctl::Notification::Output {
+            pane: tmuxctl::PaneId(1),
+            bytes: b"news".to_vec(),
+        });
+        assert_eq!(view.window_output_seq(window), 1);
+        let display = view.window_display_seq(window);
+        view.apply_redraw(tmuxctl::Notification::Output {
+            pane: tmuxctl::PaneId(1),
+            bytes: b"\x1b[Hredrawn".to_vec(),
+        });
+        assert_eq!(view.window_output_seq(window), 1, "not news");
+        assert_ne!(view.window_display_seq(window), display, "but it repaints");
     }
 
     #[test]

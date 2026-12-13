@@ -758,14 +758,27 @@ fn termination_removes_the_selected_non_managed_session() {
     tmux(&["has-session", "-t", "=starcom"]);
 }
 
-/// SFTP upload writes a file the shell can read. The fixture sshd must offer
+/// SFTP upload writes files the shell can read. The fixture sshd must offer
 /// the sftp subsystem; scripts/test-ssh.sh adds it when sftp-server exists.
+/// The second file spans several windows of pipelined writes and ends in a
+/// partial one.
 #[test]
 #[ignore = "requires the isolated SSH/tmux fixture"]
 fn sftp_put_writes_a_file_the_shell_can_read() {
     let name = format!("starcom-sftp-{}.txt", process::id());
     let src = env::temp_dir().join(&name);
     fs::write(&src, b"starcom-sftp-payload\n").unwrap();
+    let large = env::temp_dir().join(format!("starcom-sftp-{}.bin", process::id()));
+    let mut seed = 0x2545_f491_u32;
+    let payload: Vec<u8> = (0..1_234_567)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        })
+        .collect();
+    fs::write(&large, &payload).unwrap();
     struct Cleanup(path::PathBuf);
     impl Drop for Cleanup {
         fn drop(&mut self) {
@@ -773,12 +786,33 @@ fn sftp_put_writes_a_file_the_shell_can_read() {
         }
     }
     let _cleanup = Cleanup(src.clone());
+    let _cleanup_large = Cleanup(large.clone());
 
     let mut opts = options();
     opts.timeout = time::Duration::from_secs(15);
     opts.jumps.push(options());
-    let paths = sftp::put_files(&opts, std::slice::from_ref(&src), |_| {}).unwrap();
-    assert_eq!(paths.len(), 1);
+    let mut progress = Vec::new();
+    let paths = sftp::put_files(&opts, &[src.clone(), large.clone()], |step| {
+        progress.push((step.name.to_owned(), step.done, step.total));
+    })
+    .unwrap();
+    assert_eq!(paths.len(), 2);
+    let large_progress: Vec<_> = progress
+        .iter()
+        .filter(|&&(_, _, total)| total == payload.len() as u64)
+        .map(|&(_, done, _)| done)
+        .collect();
+    assert!(
+        large_progress.windows(2).all(|pair| pair[0] <= pair[1]),
+        "progress went backwards: {large_progress:?}"
+    );
+    assert_eq!(large_progress.last(), Some(&(payload.len() as u64)));
+    // Reading 1.2 MB back through the jump host takes about 8 s in a debug
+    // build; the remote's checksum of it takes a fraction of a second.
+    assert_eq!(
+        String::from_utf8(remote_output(&opts, &format!("exec cksum {}", paths[1]))).unwrap(),
+        format!("{} {} {}\n", cksum(&payload), payload.len(), paths[1])
+    );
     let remote = &paths[0];
     assert!(
         remote.contains("/starcom-") && remote.ends_with(&format!("-{name}")),
@@ -791,40 +825,58 @@ fn sftp_put_writes_a_file_the_shell_can_read() {
         "uploaded path is not safe to exec: {remote}"
     );
 
-    let mut channel = ssh::Connection::connect(&opts)
+    assert_eq!(
+        remote_output(&opts, &format!("exec cat {remote}")),
+        b"starcom-sftp-payload\n"
+    );
+    remote_output(&opts, &format!("exec rm -f {remote} {}", paths[1]));
+}
+
+/// POSIX `cksum`: CRC-32 (polynomial 0x04C11DB7, most significant bit
+/// first) over the bytes, then over their length, least significant byte
+/// first, inverted.
+fn cksum(bytes: &[u8]) -> u32 {
+    fn step(mut crc: u32, byte: u8) -> u32 {
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 {
+                (crc << 1) ^ 0x04c1_1db7
+            } else {
+                crc << 1
+            };
+        }
+        crc
+    }
+    let mut crc = bytes.iter().fold(0, |crc, &byte| step(crc, byte));
+    let mut length = bytes.len();
+    while length != 0 {
+        crc = step(crc, length as u8);
+        length >>= 8;
+    }
+    !crc
+}
+
+/// Everything a remote command writes to stdout, until it ends.
+fn remote_output(opts: &ssh::Options, command: &str) -> Vec<u8> {
+    let mut channel = ssh::Connection::connect(opts)
         .unwrap()
-        .exec(&format!("exec cat {remote}"))
+        .exec(command)
         .unwrap();
     let deadline = time::Instant::now() + time::Duration::from_secs(10);
     let mut got = Vec::new();
-    let mut buffer = [0; 256];
+    let mut buffer = [0; 32 * 1024];
     while !channel.eof() {
-        assert!(time::Instant::now() < deadline, "cat stalled");
+        assert!(time::Instant::now() < deadline, "{command} stalled");
         match io::Read::read(&mut channel, &mut buffer) {
             Ok(0) => break,
             Ok(count) => got.extend_from_slice(&buffer[..count]),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 channel.wait(deadline).unwrap()
             }
-            Err(error) => panic!("cat: {error}"),
+            Err(error) => panic!("{command}: {error}"),
         }
     }
-    assert_eq!(got, b"starcom-sftp-payload\n");
-
-    let mut rm = ssh::Connection::connect(&opts)
-        .unwrap()
-        .exec(&format!("exec rm -f {remote}"))
-        .unwrap();
-    let deadline = time::Instant::now() + time::Duration::from_secs(10);
-    while !rm.eof() {
-        assert!(time::Instant::now() < deadline, "rm stalled");
-        match io::Read::read(&mut rm, &mut buffer) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => rm.wait(deadline).unwrap(),
-            Err(error) => panic!("rm: {error}"),
-        }
-    }
+    got
 }
 
 /// Sunset can open a `direct-tcpip` channel, and a real OpenSSH server carries

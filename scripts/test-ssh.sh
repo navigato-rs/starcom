@@ -172,4 +172,5 @@ cargo test "${cargo_args[@]}" --lib --test ssh_localhost --test ssh_migration --
 cargo test "${cargo_args[@]}" -p sunset-client --lib --no-run
 
 run_fixture 1 timeout 30s cargo test "${cargo_args[@]}" -p sunset-client --lib signs_with_isolated_openssh_agent -- --ignored --test-threads=1
+run_fixture 1 timeout 60s cargo test "${cargo_args[@]}" --lib sftp::tests::a_cancelled_upload_removes_what_it_wrote -- --ignored --test-threads=1 --exact
 run_fixture "$integration_tests" timeout 300s cargo test "${cargo_args[@]}" --test ssh_localhost --test ssh_migration -- --ignored --test-threads=1

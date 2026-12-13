@@ -26,8 +26,9 @@
   or closing that session stops it.
 - The sidebar footer is one row of icon buttons for refresh activity,
   Settings, Notes, and Leave. Recreate and Reconnect reuse the refresh slot.
-  Notes inverts while the editor is open and shows the note count on the
-  collapsed icon. The buttons stretch across the footer and lighten on hover.
+  Notes inverts while the editor is open and shows the note count as a solid
+  badge on the collapsed icon. The buttons stretch across the footer and
+  lighten on hover.
 - Settings chooses a screen effect: None, Wave, Matrix, or Retro. Wave,
   Matrix, and Retro paint at 60 Hz. Wave bends light around the pointer; a
   red or green line stays that color, and white light fringes. Matrix is a
@@ -139,6 +140,34 @@
 - A session name that ends in `;` keeps it. On the tmux command line that
   Create and migration use, `build;` became `build`, and with a start
   directory after it the command failed.
+- Clicking a pane divider without dragging no longer resizes tmux by a
+  column. A divider converts its place to cells from the split's own cell
+  count, so pane padding, the gap, and an open Notes editor do not shift it.
+- File uploads keep 16 writes in flight instead of waiting for each 32 KiB
+  write's reply. With 50 ms added each way in front of a loopback sshd, a
+  1.2 MB upload through a jump host took 4.3 s instead of 11.5 s. An upload
+  now fails after a minute without progress rather than five minutes in
+  total, so a large confirmed upload on a slow link can finish. A cancelled
+  upload still removes the files it wrote; one that stalled leaves them in
+  the remote temp directory.
+- When an upload's paths cannot be pasted, the session says where the files
+  went until something replaces the message. A session in the background
+  used to announce "Uploaded" and drop the paste if its input queue was full
+  or reconnecting; a changed pane said the paths were not pasted, without
+  them, for five seconds.
+- A wrapped link stops before a list item or a row that steps back out of
+  its indentation, so a URL that ends near the margin of a narrow pane no
+  longer copies with the next bullet's `-` or `2`.
+- A click copies an `http(s)` URL that stops on `/` beside a sidebar, such as
+  a cost panel printed to the right of a transcript, joining the path on the
+  next row. A path, or a row laid out as a table, keeps to itself.
+- A reattach no longer turns a quiet session green when its snapshot saw
+  output while attaching, and neither does the redraw a program prints after
+  Starcom resizes the client or a pane, splits, zooms, or swaps panes.
+- With Notes open, the terminal hides whole rows at its top instead of
+  cutting its top row in half. Without Notes, the last row stays on the
+  bottom edge as before.
+- A long non-ASCII file name no longer crashes the upload progress label.
 
 ## v0.3.1
 

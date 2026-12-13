@@ -14,20 +14,23 @@ pub enum Axis {
 pub struct Boundary {
     pane: tmuxctl::PaneId,
     pane_cells: usize,
+    /// Cells both sides share along the split axis, without tmux's one-cell
+    /// separator. The split ratio is a fraction of this span.
+    span_cells: usize,
 }
 
 impl Boundary {
-    /// Size from the GUI pixels and the same cell metrics used to paint.
-    fn resize_pixels(
-        self,
-        axis: Axis,
-        first_pixels: f32,
-        cell: f32,
-    ) -> Option<(tmuxctl::PaneId, input::Resize)> {
-        if !(cell.is_finite() && cell > 0.0 && first_pixels.is_finite()) {
+    /// The first pane's size for a divider at `ratio` of the split. Cells come
+    /// from the ratio, not from pixels: a pane's padding, the divider gap, and
+    /// local chrome such as the notes editor change the pixels, not tmux's
+    /// cells, so a click that leaves the ratio alone sends nothing.
+    fn resize_ratio(self, axis: Axis, ratio: f32) -> Option<(tmuxctl::PaneId, input::Resize)> {
+        if !ratio.is_finite() || self.span_cells < 2 {
             return None;
         }
-        let cells = (first_pixels / cell).round().clamp(1.0, 4096.0) as usize;
+        let cells = (ratio * self.span_cells as f32)
+            .round()
+            .clamp(1.0, (self.span_cells - 1) as f32) as usize;
         (cells != self.pane_cells).then_some((
             self.pane,
             input::Resize {
@@ -107,6 +110,7 @@ impl Node {
                                 Axis::Horizontal => pane.state.size.columns(),
                                 Axis::Vertical => pane.state.size.rows(),
                             },
+                            span_cells: high - low - (cut - first_end),
                         })
                 } else {
                     None
@@ -213,26 +217,49 @@ impl Node {
                     } else {
                         "This divider cannot change tmux geometry right now."
                     });
+                let cell = match axis {
+                    Axis::Horizontal => cell_width,
+                    Axis::Vertical => row_height,
+                };
+                // A press is not a drag until it moves half a cell; otherwise
+                // where the pointer landed inside the gap nudges the ratio.
+                // Once it has, it stays a drag until release, even back over
+                // its origin.
+                let along = |position: egui::Pos2| match axis {
+                    Axis::Horizontal => position.x - rect.min.x,
+                    Axis::Vertical => position.y - rect.min.y,
+                };
+                let latch = id.with("div-moved");
+                if response.drag_started() {
+                    ui.data_mut(|data| data.remove::<bool>(latch));
+                }
                 if response.dragged()
+                    && let Some(position) = response.interact_pointer_pos()
+                    && let Some(origin) = ui.input(|input| input.pointer.press_origin())
+                    && (along(position) - along(origin)).abs() >= cell * 0.5
+                {
+                    ui.data_mut(|data| data.insert_temp(latch, true));
+                }
+                let moved = ui.data(|data| data.get_temp::<bool>(latch).unwrap_or(false));
+                if response.dragged()
+                    && moved
                     && available > 0.0
                     && let Some(position) = response.interact_pointer_pos()
                 {
-                    let position = match axis {
-                        Axis::Horizontal => position.x - rect.min.x,
-                        Axis::Vertical => position.y - rect.min.y,
-                    };
-                    *ratio = ((position - gap * 0.5) / available).clamp(0.05, 0.95);
+                    *ratio = ((along(position) - gap * 0.5) / available).clamp(0.05, 0.95);
                     ui.ctx().request_repaint();
                 }
+                if response.drag_stopped() {
+                    ui.data_mut(|data| data.remove::<bool>(latch));
+                }
+                // Release sends where the divider is drawn: the ratio is
+                // clamped again to keep each side's minimum width.
                 if remote_resize
+                    && moved
                     && response.drag_stopped()
-                    && let Some(resize) = remote_boundary.and_then(|edge| {
-                        let cell = match axis {
-                            Axis::Horizontal => cell_width,
-                            Axis::Vertical => row_height,
-                        };
-                        edge.resize_pixels(axis, boundary, cell)
-                    })
+                    && available > 0.0
+                    && let Some(resize) = remote_boundary
+                        .and_then(|edge| edge.resize_ratio(axis, boundary / available))
                 {
                     resizes.push(resize);
                 }
@@ -370,10 +397,9 @@ mod tests {
         let boundary = Boundary {
             pane: tmuxctl::PaneId(2),
             pane_cells: 40,
+            span_cells: 80,
         };
-        let (pane, resize) = boundary
-            .resize_pixels(Axis::Horizontal, 400.0, 8.0)
-            .unwrap();
+        let (pane, resize) = boundary.resize_ratio(Axis::Horizontal, 0.625).unwrap();
         assert_eq!(pane, tmuxctl::PaneId(2));
         assert_eq!(
             resize,
@@ -382,15 +408,141 @@ mod tests {
                 cells: 50
             }
         );
-        assert!(
+        assert!(boundary.resize_ratio(Axis::Horizontal, 0.5).is_none());
+        assert!(boundary.resize_ratio(Axis::Vertical, f32::NAN).is_none());
+        assert_eq!(
             boundary
-                .resize_pixels(Axis::Horizontal, 320.0, 8.0)
-                .is_none()
+                .resize_ratio(Axis::Horizontal, 0.0)
+                .unwrap()
+                .1
+                .cells,
+            1,
+            "each side keeps at least one cell"
         );
-        assert!(
-            boundary
-                .resize_pixels(Axis::Vertical, 10.0, f32::NAN)
-                .is_none()
+    }
+
+    #[test]
+    fn an_even_split_reports_its_own_size_back() {
+        // 80|80 in a 161-column client: the ratio built from tmux's cells
+        // converts back to 80 whatever the pane padding and divider gap are.
+        // Pixels used to round this to 81, so a plain click resized tmux.
+        let left = pane(1, 0, 0, 80, 24);
+        let right = pane(2, 81, 0, 80, 24);
+        let Some(Node::Split {
+            ratio,
+            boundary: Some(boundary),
+            ..
+        }) = Node::from_panes(&[&left, &right])
+        else {
+            panic!("an inferred, resizable split");
+        };
+        assert_eq!(boundary.span_cells, 160);
+        assert!(boundary.resize_ratio(Axis::Horizontal, ratio).is_none());
+    }
+
+    /// Drive one divider through egui frames: press on it, move along the
+    /// axis by each offset in pixels, then release. Returns what release sent.
+    fn drag_divider(
+        node: &mut Node,
+        at: f32,
+        offsets: &[f32],
+    ) -> Vec<(tmuxctl::PaneId, input::Resize)> {
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1286.0, 400.0));
+        let mut resizes = Vec::new();
+        let mut frame = |events: Vec<egui::Event>, node: &mut Node| {
+            let input = egui::RawInput {
+                screen_rect: Some(rect),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                node.draw(
+                    ui,
+                    rect,
+                    egui::Id::new("split"),
+                    true,
+                    8.0,
+                    16.0,
+                    &mut resizes,
+                    &mut |_, _, _| {},
+                );
+            });
+        };
+        let origin = egui::pos2(at, 200.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(origin)], node);
+        frame(vec![button(origin, true)], node);
+        let mut last = origin;
+        for offset in offsets {
+            last = origin + egui::vec2(*offset, 0.0);
+            frame(vec![egui::Event::PointerMoved(last)], node);
+        }
+        frame(vec![button(last, false)], node);
+        frame(Vec::new(), node);
+        resizes
+    }
+
+    /// Its divider is drawn at 640..646 of the 1280 px the panes share.
+    fn even_split() -> Node {
+        let left = pane(1, 0, 0, 80, 24);
+        let right = pane(2, 81, 0, 80, 24);
+        Node::from_panes(&[&left, &right]).unwrap()
+    }
+
+    #[test]
+    fn a_click_or_a_wobble_on_a_divider_sends_nothing() {
+        assert!(drag_divider(&mut even_split(), 643.0, &[]).is_empty());
+        assert!(drag_divider(&mut even_split(), 643.0, &[2.0, -3.0, 1.0]).is_empty());
+    }
+
+    #[test]
+    fn a_click_on_a_divider_held_at_its_minimum_sends_nothing() {
+        // A 5-column pane is drawn 80 px wide, at its minimum, so the drawn
+        // divider stands for 10 cells. A click must not resize it to that.
+        let left = pane(1, 0, 0, 5, 24);
+        let right = pane(2, 6, 0, 155, 24);
+        let mut node = Node::from_panes(&[&left, &right]).unwrap();
+        assert!(drag_divider(&mut node, 83.0, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_drag_follows_the_pointer_back_over_its_origin() {
+        let mut node = even_split();
+        let resizes = drag_divider(&mut node, 643.0, &[40.0, 1.0]);
+        assert!(resizes.is_empty(), "back where it started: {resizes:?}");
+        let resizes = drag_divider(&mut even_split(), 643.0, &[40.0]);
+        assert_eq!(
+            resizes,
+            vec![(
+                tmuxctl::PaneId(1),
+                input::Resize {
+                    axis: input::Axis::Columns,
+                    cells: 85
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn release_sends_the_divider_where_it_is_drawn() {
+        // Far left, the ratio clamps to 5% (64 px), but the divider is drawn
+        // at each side's 80 px minimum: 10 of the 160 cells, not 8.
+        let resizes = drag_divider(&mut even_split(), 643.0, &[-20.0, -1000.0]);
+        assert_eq!(
+            resizes,
+            vec![(
+                tmuxctl::PaneId(1),
+                input::Resize {
+                    axis: input::Axis::Columns,
+                    cells: 10
+                }
+            )]
         );
     }
 

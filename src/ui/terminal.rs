@@ -78,8 +78,27 @@ fn scroll_origin(history: usize, display_offset: usize, row_height: f32, frac: f
 /// Offset that shows the last `view_height` of the buffer. The content height
 /// itself is past the last row; show_rows uses the offset before egui clamps,
 /// so that paints into empty space (blank panes with a sliver of the prompt).
-fn tip_origin(total_rows: usize, row_height: f32, view_height: f32) -> f32 {
-    (total_rows as f32 * row_height - view_height).max(0.0)
+fn tip_origin(total_rows: usize, row_height: f32, view_height: f32, fit: TipFit) -> f32 {
+    let overflow = (total_rows as f32 * row_height - view_height).max(0.0);
+    if fit == TipFit::Bottom || row_height <= 0.0 {
+        return overflow;
+    }
+    // Round up to a whole row, so the top row is not cut in half; the
+    // leftover sliver is blank space under the last row. The small tolerance
+    // keeps float error from hiding one more row when the view is an exact
+    // number of rows. show_rows clamps afterwards, so the offset may pass
+    // the clamp by less than one row.
+    (overflow / row_height - 0.01).ceil().max(0.0) * row_height
+}
+
+/// How a pane at its live tip lines up when it is shorter than the screen.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum TipFit {
+    /// The last row sits on the bottom edge, as in any terminal.
+    Bottom,
+    /// Local chrome (the notes editor) covers rows tmux still counts: hide
+    /// whole rows at the top instead of cutting the top row in half.
+    WholeRows,
 }
 
 struct HistoryViewport {
@@ -277,6 +296,7 @@ impl PaneUi {
         neighbors: layout::Neighbors,
         zoomed: bool,
         frozen: bool,
+        fit: TipFit,
     ) -> Vec<input::Action> {
         self.rect = rect;
         self.painted_rows = 0;
@@ -372,7 +392,7 @@ impl PaneUi {
                     // Dragging contents is local selection, never a pan. The
                     // scrollbar stays local even when wheel belongs to the app.
                     .scroll_source(terminal_scroll_source(to_app));
-                let tip = tip_origin(total_rows, row_height, ui.available_height());
+                let tip = tip_origin(total_rows, row_height, ui.available_height(), fit);
                 if self.stuck {
                     area = area.vertical_scroll_offset(tip);
                 } else {
@@ -1415,8 +1435,25 @@ mod tests {
 
     #[test]
     fn tip_origin_is_the_last_viewport_not_past_the_end() {
-        assert!((tip_origin(100, 20.0, 800.0) - 1200.0).abs() < 0.01);
-        assert_eq!(tip_origin(10, 20.0, 800.0), 0.0);
+        assert!((tip_origin(100, 20.0, 800.0, TipFit::Bottom) - 1200.0).abs() < 0.01);
+        assert_eq!(tip_origin(10, 20.0, 800.0, TipFit::Bottom), 0.0);
+    }
+
+    #[test]
+    fn with_notes_open_the_tip_hides_whole_rows() {
+        // The notes editor leaves 790 px for a screen of 40 rows of 20 px:
+        // one row and a half would be cut at the top. Hide two whole rows.
+        let whole = TipFit::WholeRows;
+        assert!((tip_origin(40, 20.0, 770.0, whole) - 40.0).abs() < 0.01);
+        assert!((tip_origin(100, 20.0, 790.0, whole) - 1220.0).abs() < 0.01);
+        assert!(
+            (tip_origin(100, 17.3, 865.0, whole) - 865.0).abs() < 0.01,
+            "an exact fit stays exact despite float error"
+        );
+        assert!(
+            (tip_origin(100, 20.0, 790.0, TipFit::Bottom) - 1210.0).abs() < 0.01,
+            "without notes the last row stays on the bottom edge"
+        );
     }
 
     #[test]

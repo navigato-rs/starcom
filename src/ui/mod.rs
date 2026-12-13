@@ -673,6 +673,23 @@ impl DesktopUi {
         self.creating = Some(name);
     }
 
+    /// An upload on `target` that has just finished with these paths.
+    #[cfg(test)]
+    pub(crate) fn upload_finished(&mut self, target: desktop::Target, paths: Vec<String>) {
+        let (sender, events) = sync::mpsc::channel();
+        sender.send(UploadEvent::Done(paths)).unwrap();
+        self.upload = Some(Upload {
+            events,
+            target,
+            cancel: sync::Arc::default(),
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notice_text(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
     #[cfg(test)]
     pub(crate) fn form_connection(&self) -> anyhow::Result<desktop::Connection> {
         self.form.connection()
@@ -2198,7 +2215,7 @@ impl DesktopUi {
         let mut steps: Vec<Step> = Vec::new();
         let connection_epoch = state.epoch();
         if let Some((target, paths)) = self.poll_upload(root.ctx()) {
-            steps.extend(self.complete_upload(state, target, paths));
+            steps.extend(self.complete_upload(state, target, &paths));
         }
         self.sync_option_rows(state);
 
@@ -2366,6 +2383,11 @@ impl DesktopUi {
                 {
                     let generation = self.generation;
                     let font_size = self.font_size;
+                    let fit = if self.option_panel_height > 0.0 {
+                        terminal::TipFit::WholeRows
+                    } else {
+                        terminal::TipFit::Bottom
+                    };
                     let pane_ui = &mut self.pane_ui;
                     let zoomed = self.zoomed_windows.contains(&id);
                     let focused = &mut self.focused;
@@ -2414,6 +2436,7 @@ impl DesktopUi {
                                         state.phase,
                                         desktop::Phase::Watching | desktop::Phase::Demo
                                     ),
+                                    fit,
                                 );
                                 pane_events
                                     .extend(events.into_iter().map(|action| (pane_id, action)));
@@ -2707,28 +2730,39 @@ impl DesktopUi {
         &mut self,
         state: &desktop::State,
         target: desktop::Target,
-        paths: Vec<String>,
+        paths: &[String],
     ) -> Vec<Step> {
         let n = paths.len();
         let label = if n == 1 { "file" } else { "files" };
         if state.target(target.pane()) != Some(target) {
-            self.notice = Some(format!(
-                "Uploaded {n} {label}, but the original pane changed; paths were not pasted."
-            ));
-            self.notice_until = Some(time::Instant::now() + time::Duration::from_secs(5));
+            self.upload_not_pasted(paths, "the original pane changed");
             return Vec::new();
         }
         self.notice = Some(format!("Uploaded {n} {label}."));
         self.notice_until = Some(time::Instant::now() + time::Duration::from_secs(3));
-        match paste_remote_paths(&paths)
+        match paste_remote_paths(paths)
             .and_then(|text| terminal_input::Paste::new(&text).map_err(anyhow::Error::from))
         {
             Ok(paste) => vec![Step::Send(target, terminal_input::Action::Paste(paste))],
             Err(error) => {
-                self.notice = Some(error.to_string());
+                self.upload_not_pasted(paths, &error.to_string());
                 Vec::new()
             }
         }
+    }
+
+    /// The files are on the server but their paths were not pasted: say
+    /// where they went, and keep saying it until something replaces it, since
+    /// the tab may not be on screen.
+    pub(crate) fn upload_not_pasted(&mut self, paths: &[String], reason: &str) {
+        let mut uploaded = paths.join(" ");
+        if uploaded.chars().count() > 200 {
+            uploaded = uploaded.chars().take(199).chain(['…']).collect();
+        }
+        self.notice = Some(format!(
+            "Uploaded to {uploaded}, but the paths were not pasted: {reason}."
+        ));
+        self.notice_until = None;
     }
 
     /// Keyboard copy prefers a live selection and otherwise copies the visible
@@ -2789,10 +2823,10 @@ impl DesktopUi {
 }
 
 fn upload_label(name: &str, done: u64, total: u64) -> String {
-    let short = if name.len() > 24 {
-        format!("…{}", &name[name.len() - 23..])
-    } else {
-        name.to_owned()
+    // Count characters, not bytes: a local file name can be any UTF-8.
+    let short = match name.char_indices().rev().nth(22) {
+        Some((start, _)) if name.chars().count() > 24 => format!("…{}", &name[start..]),
+        _ => name.to_owned(),
     };
     if total >= 1024 * 1024 {
         format!(
@@ -3197,14 +3231,9 @@ fn paint_notes_glyph(
     let count_text = if open { None } else { notes_count_text(count) };
     let left = page.left() + 2.5;
     let right = page.right() - 2.5;
-    let lines: &[f32] = if count_text.is_some() {
-        &[0.30, 0.50]
-    } else {
-        &[0.30, 0.50, 0.70]
-    };
-    for (index, fraction) in lines.iter().enumerate() {
+    for (index, fraction) in [0.30, 0.50, 0.70].into_iter().enumerate() {
         let y = page.top() + page.height() * fraction;
-        let end = if count_text.is_none() && index == 2 {
+        let end = if index == 2 {
             left + (right - left) * 0.62
         } else {
             right
@@ -3214,22 +3243,27 @@ fn paint_notes_glyph(
     let Some(text) = count_text else {
         return;
     };
-    let size = if text.len() == 1 { 8.0 } else { 6.5 };
-    let galley = egui::WidgetText::from(egui::RichText::new(text).size(size).color(ink))
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            16.0,
-            egui::TextStyle::Small,
-        );
-    painter.galley(
-        egui::pos2(
-            page.right() - 1.2 - galley.size().x,
-            page.bottom() - 0.6 - galley.size().y,
-        ),
-        galley,
-        ink,
+    // A solid badge on the page's corner, dark digits on the accent color,
+    // ringed with the panel color so it stands apart from the outline.
+    let font = egui::FontId::proportional(10.0);
+    let digits = egui::Color32::from_rgb(12, 18, 28);
+    let galley = painter.layout_no_wrap(text, font, digits);
+    let height = 11.0_f32;
+    let width = (galley.size().x + 5.0).max(height);
+    // Centered on the page's corner, pulled left only as far as two digits
+    // need to stay inside the button.
+    let center_x = (page.right() + 0.5).min(rect.right() - 0.5 - width / 2.0);
+    let badge = egui::Rect::from_center_size(
+        egui::pos2(center_x, page.top() + 1.5),
+        egui::vec2(width, height),
     );
+    painter.rect_filled(
+        badge.expand(1.5),
+        height / 2.0 + 1.5,
+        ui.visuals().panel_fill,
+    );
+    painter.rect_filled(badge, height / 2.0, ink);
+    painter.galley(badge.center() - galley.size() / 2.0, galley, digits);
 }
 
 fn notes_count_text(count: usize) -> Option<String> {
@@ -4784,6 +4818,37 @@ mod tests {
             "the paste request and the keystrokes must both survive, in order"
         );
         assert!(ui.notice.is_none(), "nothing should have been dropped");
+    }
+
+    #[test]
+    fn upload_label_shortens_any_utf8_name_by_characters() {
+        let name = "отчёт_о_производительности_за_ноябрь.png";
+        let label = upload_label(name, 0, 10);
+        let short = label.split("  ").next().unwrap();
+        assert!(short.starts_with('…'));
+        assert_eq!(short.chars().count(), 24);
+        assert!(name.ends_with(&short['…'.len_utf8()..]));
+        assert!(upload_label("short.png", 0, 10).starts_with("short.png"));
+        let ascii = "a_rather_long_file_name_here.txt";
+        assert_eq!(
+            upload_label(ascii, 0, 10).split("  ").next().unwrap(),
+            "…long_file_name_here.txt",
+            "ASCII names shorten as before"
+        );
+    }
+
+    #[test]
+    fn an_upload_whose_pane_changed_says_where_the_files_went() {
+        let (_ctx, mut ui, mut state, _pane, target) = focus_demo_pane();
+        state.generation += 1;
+        let paths = ["/tmp/starcom-1-0-notes.txt".to_owned()];
+        assert!(ui.complete_upload(&state, target, &paths).is_empty());
+        let notice = ui.notice.as_deref().unwrap();
+        assert!(
+            notice.contains("/tmp/starcom-1-0-notes.txt") && notice.contains("pane changed"),
+            "{notice}"
+        );
+        assert!(ui.notice_until.is_none(), "it stays until replaced");
     }
 
     #[test]

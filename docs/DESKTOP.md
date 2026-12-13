@@ -75,11 +75,13 @@ that stream and reconnects once without retrying the non-idempotent command.
 
 The **Notes** icon in the sidebar footer exposes key/value notes attached to
 the selected tmux window. Opening it inverts the notebook. A nonzero count is
-shown in the corner of the collapsed icon; an empty session shows no digit.
+shown as a solid badge on the corner of the collapsed icon; an empty session
+shows no badge.
 The editor grows upward from the bottom by exactly the rows it needs, up to
 the space needed to keep the terminal usable; larger sets scroll. This local
-editor leaves the remote tmux client size and pane layout unchanged. Each row
-has a name, value, and delete button; the first empty row creates another note.
+editor leaves the remote tmux client size and pane layout unchanged, so the
+terminal above it hides whole rows at its top (scroll up to see them) rather
+than cutting a row in half. Each row has a name, value, and delete button; the first empty row creates another note.
 The `@` prefix is implicit. Starcom accepts a nonempty name of up to 64 ASCII
 letters, digits, dots, underscores, and hyphens; spaces and other characters
 are dropped while typing. Values are single-line, control-free text up to 4096
@@ -164,11 +166,11 @@ default 14), the screen effect (`effect`, `none`, `wave`, `matrix`, or
 active green (`idle`, default 30 seconds, 0 off; see
 `etc/workspace.conf.example`). Quiet rows then spread from green toward dark
 blue between the newest and oldest quiet tab, on a log scale. Only output
-printed while connected moves a row: adding a session, a reconnect, or a
-resync leaves the quiet colors where they were, and output printed during an
-outage arrives in the reconnect snapshot without counting as new. The
-redraw, font, effect, and idle settings are also on the
-**Settings** panel. The last-used session is the target used to resume
+printed while connected moves a row: adding a session, a reconnect, a
+resync, and the redraw after Starcom resizes the client or changes a layout
+leave the quiet colors where they were, and output printed during an outage
+or while reattaching arrives in the snapshot without counting as new. The
+redraw, font, effect, and idle settings are also on the **Settings** panel. The last-used session is the target used to resume
 that tab on startup.
 Nothing that would let a reader of that file connect is written: no keys, no
 passphrases, no host-key material, and no terminal contents. An identity entry
@@ -328,7 +330,9 @@ cell has one, otherwise an `http(s)` URL or absolute path covering the cell
 (including when the link is split across soft-wrapped rows, hard-wrapped
 inside a TUI box, hard-wrapped after `?` or a Grok message clock onto the
 next indented row, or hard-wrapped at column zero after an unfinished `/` or
-`?`),
+`?`; an `http(s)` URL that stops on `/` beside a sidebar's text joins its next
+row too, while a list marker, a row that steps back out of the continuation's
+indentation, or a row with no letter or digit ends it),
 or — for a short underlined "click here to copy" affordance whose OSC 8 tmux
 has stripped — a URL on the same or an adjacent line. A long underlined run is
 treated as content, not a link. Hover shows the destination. A tiny pointer
@@ -355,8 +359,13 @@ asks **Yes** / **No** in that row instead of being discarded. Switching
 sessions keeps the upload running; Cancel or closing that session stops it.
 Delayed completion never pastes into a replacement pane after a reconnect or
 layout change. The upload uses its own SSH connection, so it cannot stall the
-tmux control channel. On Wayland, Starcom binds `wl_data_device` itself because
-winit 0.30 does not; the bounded URI-list read runs off the event thread.
+tmux control channel. It keeps up to 16 writes of 32 KiB in flight, and fails
+only after a minute in which the server acknowledged nothing, however long the
+whole transfer takes. A cancelled batch, or one that fails while the server
+still answers, removes the files it already wrote; after a stall, or a write
+left half sent, they stay in the remote temp directory. On Wayland, Starcom
+binds `wl_data_device` itself because winit 0.30 does not; the bounded URI-list
+read runs off the event thread.
 
 The renderer paints only visible history rows. The workspace-wide terminal font
 size in **Settings** changes the cell metrics used both to paint and to tell tmux
@@ -432,7 +441,11 @@ ordinary client would use, so other attached clients see them.
 
 ## Pane dividers
 
-Dragging a divider previews the split locally. On release, an interactive
+Dragging a divider previews the split locally. A press is not a drag until it
+moves half a cell; from then on the divider follows the pointer until release.
+On release, the divider's drawn place as a fraction of the split, times the
+split's cells (not its pixels, which include pane padding and the gap),
+becomes the new size, and only a change is sent: an interactive
 connection sends `resize-pane` to tmux — the same shared layout change a normal
 tmux client would make — waits for the pane to redraw, then reconstructs from
 the server's geometry. Cells stay at the real font size; they are not scaled.

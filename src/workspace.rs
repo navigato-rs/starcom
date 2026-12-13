@@ -43,10 +43,8 @@ struct Tab {
     client: sync::Arc<desktop::Client>,
     server: Option<desktop::ServerKey>,
     ui: ui::DesktopUi,
-    last_seq: u64,
-    last_output_seq: u64,
+    last_seen: Seen,
     last_output: time::Instant,
-    last_phase: desktop::Phase,
     last_revision: u64,
 }
 
@@ -245,10 +243,8 @@ fn spawn_tab(
         client: sync::Arc::new(desktop::Client::new(wake)?),
         server: None,
         ui: ui::DesktopUi::with_config(config, config_load_error),
-        last_seq: 0,
-        last_output_seq: 0,
+        last_seen: Seen::NOTHING,
         last_output: time::Instant::now(),
-        last_phase: desktop::Phase::Idle,
         last_revision: 0,
     })
 }
@@ -274,6 +270,50 @@ fn live_phase(phase: desktop::Phase) -> bool {
         phase,
         desktop::Phase::Watching | desktop::Phase::Demo | desktop::Phase::Resynchronizing
     )
+}
+
+/// A tab's worker state as the workspace last sampled it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Seen {
+    phase: desktop::Phase,
+    /// Anything that repaints the tab's window.
+    display: u64,
+    /// Pane output only.
+    output: u64,
+    /// Bumped by every attach and resynchronization.
+    generation: u64,
+}
+
+impl Seen {
+    const NOTHING: Self = Self {
+        phase: desktop::Phase::Idle,
+        display: 0,
+        output: 0,
+        generation: 0,
+    };
+
+    fn of(tab: &Tab, state: &desktop::State) -> Self {
+        let (display, output) = state.view.as_ref().map_or((0, 0), |view| {
+            (tab.ui.display_seq(view), tab.ui.output_seq(view))
+        });
+        Self {
+            phase: logical_phase(tab, state),
+            display,
+            output,
+            generation: state.generation,
+        }
+    }
+
+    /// The remote program printed something since `before`, within one live
+    /// view. A reattach, a resynchronization, or a tab following another
+    /// window changes the count without new output, even when several phases
+    /// pass between two samples and both read Watching.
+    fn fresh_output(self, before: Self) -> bool {
+        self.output != before.output
+            && self.generation == before.generation
+            && live_phase(self.phase)
+            && live_phase(before.phase)
+    }
 }
 
 fn logical_phase(tab: &Tab, state: &desktop::State) -> desktop::Phase {
@@ -778,19 +818,15 @@ impl Workspace {
             if revision == tab.last_revision {
                 continue;
             }
-            let phase = state.phase;
-            let (seq, output_seq) = state
-                .view
-                .as_ref()
-                .map(|view| (tab.ui.display_seq(view), tab.ui.output_seq(view)))
-                .unwrap_or((0, 0));
+            let seen = Seen::of(tab, &state);
             drop(state);
 
-            let phase_changed = phase != tab.last_phase;
-            let display_changed = seq != tab.last_seq;
-            let fresh_output = output_seq != tab.last_output_seq;
+            let before = tab.last_seen;
+            let phase_changed = seen.phase != before.phase;
+            let display_changed = seen.display != before.display;
+            let fresh_output = seen.fresh_output(before);
             let was_quiet = self.idle > 0
-                && live_phase(tab.last_phase)
+                && live_phase(before.phase)
                 && now.saturating_duration_since(tab.last_output)
                     >= time::Duration::from_secs(u64::from(self.idle));
             let visible = !self.composer_open && index == self.active;
@@ -803,14 +839,10 @@ impl Workspace {
             }
             if !visible {
                 tab.last_revision = revision;
-                if phase_changed || display_changed {
-                    tab.last_phase = phase;
-                    tab.last_seq = seq;
-                }
                 if fresh_output {
                     tab.last_output = now;
-                    tab.last_output_seq = output_seq;
                 }
+                tab.last_seen = seen;
             }
         }
 
@@ -1537,21 +1569,12 @@ impl Workspace {
                 let now = time::Instant::now();
                 for tab in &mut self.tabs {
                     let state = tab.client.lock();
-                    let phase = logical_phase(tab, &state);
-                    let (seq, output_seq) = state
-                        .view
-                        .as_ref()
-                        .map(|view| (tab.ui.display_seq(view), tab.ui.output_seq(view)))
-                        .unwrap_or((0, 0));
+                    let seen = Seen::of(tab, &state);
                     drop(state);
-                    if output_seq != tab.last_output_seq {
+                    if seen.fresh_output(tab.last_seen) {
                         tab.last_output = now;
-                        tab.last_output_seq = output_seq;
                     }
-                    if seq != tab.last_seq || phase != tab.last_phase {
-                        tab.last_seq = seq;
-                        tab.last_phase = phase;
-                    }
+                    tab.last_seen = seen;
                 }
 
                 let add = new_session_button(ui, self.composer_open)
@@ -1941,8 +1964,12 @@ impl Workspace {
             } else {
                 continue;
             };
-            let steps = tab.ui.complete_upload(&tab.client.lock(), target, paths);
-            let _ = submit_frame(tab, steps, &mut || None);
+            let steps = tab.ui.complete_upload(&tab.client.lock(), target, &paths);
+            // A full input queue or a reconnect must not lose the paths after
+            // "Uploaded" was announced: say where the files went instead.
+            if let Err(error) = submit_frame(tab, steps, &mut || None) {
+                tab.ui.upload_not_pasted(&paths, &format!("{error:#}"));
+            }
         }
     }
 
@@ -2330,6 +2357,24 @@ mod tests {
             });
             action
         };
+        // The bytes a frame sends to its terminal. A frame can also carry
+        // other steps, such as the client size Starcom reports once the pane
+        // has kept one size for 200 ms, which a slow run reaches mid-test.
+        let sent = |action: &Action| -> Vec<u8> {
+            let Action::Tab(_, ref inner) = *action else {
+                return Vec::new();
+            };
+            let ui::Action::Frame(ref steps) = **inner else {
+                return Vec::new();
+            };
+            steps
+                .iter()
+                .flat_map(|step| match *step {
+                    ui::Step::Send(_, crate::input::Action::Bytes(ref bytes)) => bytes.clone(),
+                    _ => Vec::new(),
+                })
+                .collect()
+        };
         {
             let mut state = workspace.tabs[0].client.lock();
             state.phase = desktop::Phase::Watching;
@@ -2339,8 +2384,9 @@ mod tests {
         run(&mut workspace, vec![]);
         assert!(workspace.tabs[0].ui.terminal_focused(&ctx));
         let typed = run(&mut workspace, vec![egui::Event::Text("x".into())]);
-        assert!(
-            matches!(&typed, Action::Tab(_, inner) if matches!(**inner, ui::Action::Frame(_))),
+        assert_eq!(
+            sent(&typed),
+            b"x",
             "the focused terminal takes typing, or this test proves nothing"
         );
 
@@ -2355,8 +2401,9 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         let action = run(&mut workspace, vec![escape]);
-        assert!(
-            !matches!(&action, Action::Tab(_, inner) if matches!(**inner, ui::Action::Frame(_))),
+        assert_eq!(
+            sent(&action),
+            b"",
             "Escape closing the dialog reached the terminal"
         );
         assert!(!workspace.about, "Escape closes the dialog");
@@ -2365,6 +2412,45 @@ mod tests {
         assert!(
             workspace.tabs[0].ui.terminal_focused(&ctx),
             "closing the dialog gives the keyboard back to the terminal"
+        );
+    }
+
+    #[test]
+    fn a_hidden_tabs_upload_names_its_paths_when_input_is_refused() {
+        let mut workspace = Workspace::new(sync::Arc::new(|| {}), desktop::Startup::Demo).unwrap();
+        let tab = &mut workspace.tabs[0];
+        *tab.client.lock() = desktop::State::interactive_demo().unwrap();
+        let pane = *tab
+            .client
+            .lock()
+            .view
+            .as_ref()
+            .unwrap()
+            .panes()
+            .keys()
+            .next()
+            .unwrap();
+        let target = tab.client.target(pane).unwrap();
+        // The input queue is full, so the paste of the paths is refused.
+        let mut refused = false;
+        for _ in 0..100_000 {
+            if tab
+                .client
+                .submit(target, crate::input::Action::Bytes(b"x".to_vec()))
+                .is_err()
+            {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused);
+        tab.ui
+            .upload_finished(target, vec!["/tmp/starcom-1-0-notes.txt".to_owned()]);
+        workspace.pump_hidden_uploads(&egui::Context::default(), None);
+        let notice = workspace.tabs[0].ui.notice_text().unwrap();
+        assert!(
+            notice.contains("/tmp/starcom-1-0-notes.txt") && notice.contains("not pasted"),
+            "{notice}"
         );
     }
 
@@ -4022,6 +4108,127 @@ mod tests {
         assert!(
             !workspace.remote_changed(),
             "selected contents stay pending only until show paints"
+        );
+    }
+
+    #[test]
+    fn only_output_within_one_live_view_is_fresh() {
+        let live = Seen {
+            phase: desktop::Phase::Watching,
+            display: 4,
+            output: 2,
+            generation: 7,
+        };
+        let printed = Seen {
+            display: 5,
+            output: 3,
+            ..live
+        };
+        assert!(printed.fresh_output(live));
+        let repainted = Seen { display: 5, ..live };
+        assert!(!repainted.fresh_output(live), "a repaint is not output");
+        let reattached = Seen {
+            generation: 8,
+            ..printed
+        };
+        assert!(
+            !reattached.fresh_output(live),
+            "a reattach between two samples is not output, even when both are Watching"
+        );
+        let reconnecting = Seen {
+            phase: desktop::Phase::Reconnecting,
+            ..live
+        };
+        assert!(!printed.fresh_output(reconnecting));
+    }
+
+    #[test]
+    fn a_reattach_or_a_resize_leaves_a_quiet_tab_quiet() {
+        let mut workspace = Workspace::new(sync::Arc::new(|| {}), desktop::Startup::Demo).unwrap();
+        workspace.push_idle_tab().unwrap();
+        workspace.active = 0;
+        workspace.tabs[1].ui.set_session_name("build".to_owned());
+        let window = tmuxctl::WindowId(2);
+        let view = || {
+            let state = crate::snapshot::State::parse(
+                "%1|@2|12|3|0|0|0|0|0|0|2000|||0|2|1|0|0|0|1|0|0|0|0|0|1|",
+            )
+            .unwrap();
+            let pane = crate::snapshot::Pane::restore(
+                state,
+                &[String::new(), String::new(), String::new()],
+                &[],
+                &[],
+                0,
+            )
+            .unwrap();
+            crate::snapshot::View::new_named(
+                tmuxctl::SessionId(0),
+                vec![pane],
+                std::collections::BTreeMap::from([(window, "build".to_owned())]),
+            )
+            .unwrap()
+        };
+        let output = |bytes: &[u8]| tmuxctl::Notification::Output {
+            pane: tmuxctl::PaneId(1),
+            bytes: bytes.to_vec(),
+        };
+        {
+            let mut state = workspace.tabs[1].client.lock();
+            state.phase = desktop::Phase::Watching;
+            state.view = Some(view());
+            state.generation = 1;
+        }
+        paint(&mut workspace);
+        let quiet_since = time::Instant::now() - time::Duration::from_secs(3600);
+        workspace.tabs[1].last_output = quiet_since;
+
+        // Reattach: Reconnecting and Connecting both pass between two frames,
+        // and the rebuilt view saw a byte while attaching.
+        {
+            let mut state = workspace.tabs[1].client.lock();
+            let previous = state.view.take().unwrap();
+            let mut rebuilt = view();
+            rebuilt.apply(output(b"$ "));
+            rebuilt.preserve_history_offsets(&previous);
+            state.view = Some(rebuilt);
+            state.generation = 2;
+        }
+        paint(&mut workspace);
+        assert_eq!(workspace.tabs[1].last_output, quiet_since, "a reattach");
+
+        // The client size reported after the reattach redraws and resyncs.
+        {
+            let mut state = workspace.tabs[1].client.lock();
+            let view = state.view.as_mut().unwrap();
+            view.apply_redraw(output(b"\x1b[H$ "));
+            view.invalidate();
+            state.phase = desktop::Phase::Resynchronizing;
+        }
+        paint(&mut workspace);
+        {
+            let mut state = workspace.tabs[1].client.lock();
+            let previous = state.view.take().unwrap();
+            let mut rebuilt = view();
+            rebuilt.preserve_history_offsets(&previous);
+            state.view = Some(rebuilt);
+            state.generation = 3;
+            state.phase = desktop::Phase::Watching;
+        }
+        paint(&mut workspace);
+        assert_eq!(workspace.tabs[1].last_output, quiet_since, "a resize");
+
+        workspace.tabs[1]
+            .client
+            .lock()
+            .view
+            .as_mut()
+            .unwrap()
+            .apply(output(b"done"));
+        paint(&mut workspace);
+        assert!(
+            workspace.tabs[1].last_output > quiet_since,
+            "new output from the remote program turns the row green"
         );
     }
 
