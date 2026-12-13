@@ -636,6 +636,23 @@ fn discovery_never_starts_a_server_and_creation_is_explicit() {
     assert_eq!(listed[0].name, "starcom-created");
     assert_eq!(listed[0].panes, 1);
 
+    // The tmux command line ends a command at an argument's trailing `;`.
+    let semicolon = core::SessionName::new("semi;").unwrap();
+    sessions::create(
+        &options(),
+        absent.to_str(),
+        &semicolon,
+        core::Size::new(90, 25).unwrap(),
+    )
+    .unwrap();
+    let listed = sessions::discover(&options(), absent.to_str())
+        .unwrap()
+        .managed;
+    assert!(
+        listed.iter().any(|summary| summary.name == "semi;"),
+        "{listed:?}"
+    );
+
     // The fixture's own server is untouched by all of this.
     assert_eq!(
         tmux(&["list-sessions", "-F", "#{session_name}"]).trim(),

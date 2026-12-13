@@ -135,7 +135,7 @@ pub fn create(
         wire.push_str(&format!(
             " new-session -d -s {} -n {} -x {} -y {}",
             command::name_quote(MANAGED_SESSION)?,
-            command::name_quote(window.as_str())?,
+            argv_name(window.as_str())?,
             size.columns(),
             size.rows()
         ));
@@ -143,7 +143,7 @@ pub fn create(
         wire.push_str(&format!(
             " new-window -d -t {} -n {}",
             command::shell_quote(&format!("={MANAGED_SESSION}"))?,
-            command::name_quote(window.as_str())?,
+            argv_name(window.as_str())?,
         ));
     }
     run(options, &wire).map(|_| ())
@@ -341,7 +341,7 @@ fn rename_window(window: tmuxctl::WindowId, name: &core::SessionName) -> anyhow:
     Ok(format!(
         "rename-window -t {} {}",
         command::shell_quote(&window.to_string())?,
-        command::name_quote(name.as_str())?
+        argv_name(name.as_str())?
     ))
 }
 
@@ -356,6 +356,22 @@ fn tmux(socket: Option<&str>, no_start: bool) -> anyhow::Result<String> {
         wire.push_str(&command::shell_quote(socket)?);
     }
     Ok(wire)
+}
+
+/// A window name on the tmux command line. Unlike a control-mode command,
+/// the command line reads an argument that ends in `;` as the end of the
+/// command and drops the `;`, so `build;` became `build`, and a following
+/// `-c` failed as an unknown command. A trailing `;` is escaped; tmux would
+/// collapse a trailing `\;` too, so such a name is refused.
+fn argv_name(name: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        !name.ends_with("\\;"),
+        "a session name ending in \\; cannot be passed to tmux"
+    );
+    match name.strip_suffix(';') {
+        Some(head) => command::name_quote(&format!("{head}\\;")),
+        None => command::name_quote(name),
+    }
 }
 
 fn command_list(socket: Option<&str>, commands: &[String]) -> anyhow::Result<String> {
@@ -616,6 +632,17 @@ mod tests {
         };
         let error = discover_while(&options, None, &|| false).unwrap_err();
         assert!(format!("{error:#}").contains("superseded"), "{error:#}");
+    }
+
+    #[test]
+    fn a_trailing_semicolon_stays_in_a_command_line_name() {
+        // tmux 3.8 created `build` for `-n 'build;'` and `build;` for
+        // `-n 'build\;'`.
+        assert_eq!(argv_name("build;").unwrap(), "'build\\;'");
+        assert_eq!(argv_name(";").unwrap(), "'\\;'");
+        assert_eq!(argv_name("mid;dle").unwrap(), "'mid;dle'");
+        assert_eq!(argv_name("fix #1;").unwrap(), "'fix ##1\\;'");
+        assert!(argv_name("odd\\;").is_err());
     }
 
     const LISTING: &str = "$0|starcom||1|0|@3|work|2\n\
