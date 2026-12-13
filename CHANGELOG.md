@@ -26,8 +26,9 @@
   or closing that session stops it.
 - The sidebar footer is one row of icon buttons for refresh activity,
   Settings, Notes, and Leave. Recreate and Reconnect reuse the refresh slot.
-  Notes inverts while the editor is open and shows the note count on the
-  collapsed icon. The buttons stretch across the footer and lighten on hover.
+  Notes inverts while the editor is open and shows the note count as a solid
+  badge on the collapsed icon. The buttons stretch across the footer and
+  lighten on hover.
 - Settings chooses a screen effect: None, Wave, Matrix, or Retro. Wave,
   Matrix, and Retro paint at 60 Hz. Wave bends light around the pointer; a
   red or green line stays that color, and white light fringes. Matrix is a

@@ -75,7 +75,8 @@ that stream and reconnects once without retrying the non-idempotent command.
 
 The **Notes** icon in the sidebar footer exposes key/value notes attached to
 the selected tmux window. Opening it inverts the notebook. A nonzero count is
-shown in the corner of the collapsed icon; an empty session shows no digit.
+shown as a solid badge on the corner of the collapsed icon; an empty session
+shows no badge.
 The editor grows upward from the bottom by exactly the rows it needs, up to
 the space needed to keep the terminal usable; larger sets scroll. This local
 editor leaves the remote tmux client size and pane layout unchanged, so the
