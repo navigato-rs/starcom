@@ -136,6 +136,9 @@
   be upgraded (read-only, or a larger History) waits for the restarted
   attachment instead of failing; if that attempt fails, the server's error
   says the session was not created.
+- A session name that ends in `;` keeps it. On the tmux command line that
+  Create and migration use, `build;` became `build`, and with a start
+  directory after it the command failed.
 
 ## v0.3.1
 
