@@ -2330,6 +2330,24 @@ mod tests {
             });
             action
         };
+        // The bytes a frame sends to its terminal. A frame can also carry
+        // other steps, such as the client size Starcom reports once the pane
+        // has kept one size for 200 ms, which a slow run reaches mid-test.
+        let sent = |action: &Action| -> Vec<u8> {
+            let Action::Tab(_, ref inner) = *action else {
+                return Vec::new();
+            };
+            let ui::Action::Frame(ref steps) = **inner else {
+                return Vec::new();
+            };
+            steps
+                .iter()
+                .flat_map(|step| match *step {
+                    ui::Step::Send(_, crate::input::Action::Bytes(ref bytes)) => bytes.clone(),
+                    _ => Vec::new(),
+                })
+                .collect()
+        };
         {
             let mut state = workspace.tabs[0].client.lock();
             state.phase = desktop::Phase::Watching;
@@ -2339,8 +2357,9 @@ mod tests {
         run(&mut workspace, vec![]);
         assert!(workspace.tabs[0].ui.terminal_focused(&ctx));
         let typed = run(&mut workspace, vec![egui::Event::Text("x".into())]);
-        assert!(
-            matches!(&typed, Action::Tab(_, inner) if matches!(**inner, ui::Action::Frame(_))),
+        assert_eq!(
+            sent(&typed),
+            b"x",
             "the focused terminal takes typing, or this test proves nothing"
         );
 
@@ -2355,8 +2374,9 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         let action = run(&mut workspace, vec![escape]);
-        assert!(
-            !matches!(&action, Action::Tab(_, inner) if matches!(**inner, ui::Action::Frame(_))),
+        assert_eq!(
+            sent(&action),
+            b"",
             "Escape closing the dialog reached the terminal"
         );
         assert!(!workspace.about, "Escape closes the dialog");
