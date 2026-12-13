@@ -206,7 +206,15 @@ impl Control {
     }
 
     fn process_line(&mut self, line: &[u8]) -> Result<Option<tmuxctl::Incoming>, Error> {
-        let envelope = parse_guard(line)?;
+        // tmux does not escape command output, so a captured pane line can
+        // read `%end` or `%error: …`. Inside a reply only a well-formed guard
+        // frames; anything else that merely looks like one is content, as
+        // tmuxctl's parser also treats it.
+        let envelope = match parse_guard(line) {
+            Ok(envelope) => envelope,
+            Err(_) if self.reply.is_some() => None,
+            Err(error) => return Err(error),
+        };
         match self.reply {
             Some(ref mut reply) => match envelope {
                 Some((GuardKind::Begin, _)) => return Err(Error::NestedReply),
@@ -372,6 +380,33 @@ mod tests {
             ref other => panic!("unexpected event: {other:?}"),
         }
         assert_eq!(control.pending_commands(), 0);
+    }
+
+    #[test]
+    fn guard_like_pane_text_inside_a_reply_is_content() {
+        let mut control = Control::default();
+        let id = control.register_command().unwrap();
+        let mut events = Vec::new();
+        control
+            .feed(
+                b"%begin 1 2 1\n%end\n%begin a kickstart section\n%error: not a guard\n%end 1 2 1\n",
+                |event| events.push(event),
+            )
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        match events[0] {
+            tmuxctl::Incoming::Reply {
+                id: got,
+                result: Ok(ref output),
+            } => {
+                assert_eq!(got, id);
+                assert_eq!(
+                    output.lines,
+                    ["%end", "%begin a kickstart section", "%error: not a guard"]
+                );
+            }
+            ref other => panic!("unexpected event: {other:?}"),
+        }
     }
 
     #[test]

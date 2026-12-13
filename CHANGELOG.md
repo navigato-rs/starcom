@@ -104,6 +104,8 @@
 - Choosing another host on **+** stops the previous host's lookup before it
   runs anything there. It used to finish in the background, including on a
   host still connecting after you moved on.
+- A pane line that reads `%end` or `%error: …` no longer breaks the control
+  stream when tmux sends that pane's history.
 
 ## v0.3.1
 
