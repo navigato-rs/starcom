@@ -2823,10 +2823,10 @@ impl DesktopUi {
 }
 
 fn upload_label(name: &str, done: u64, total: u64) -> String {
-    let short = if name.len() > 24 {
-        format!("…{}", &name[name.len() - 23..])
-    } else {
-        name.to_owned()
+    // Count characters, not bytes: a local file name can be any UTF-8.
+    let short = match name.char_indices().rev().nth(22) {
+        Some((start, _)) if name.chars().count() > 24 => format!("…{}", &name[start..]),
+        _ => name.to_owned(),
     };
     if total >= 1024 * 1024 {
         format!(
@@ -4818,6 +4818,23 @@ mod tests {
             "the paste request and the keystrokes must both survive, in order"
         );
         assert!(ui.notice.is_none(), "nothing should have been dropped");
+    }
+
+    #[test]
+    fn upload_label_shortens_any_utf8_name_by_characters() {
+        let name = "отчёт_о_производительности_за_ноябрь.png";
+        let label = upload_label(name, 0, 10);
+        let short = label.split("  ").next().unwrap();
+        assert!(short.starts_with('…'));
+        assert_eq!(short.chars().count(), 24);
+        assert!(name.ends_with(&short['…'.len_utf8()..]));
+        assert!(upload_label("short.png", 0, 10).starts_with("short.png"));
+        let ascii = "a_rather_long_file_name_here.txt";
+        assert_eq!(
+            upload_label(ascii, 0, 10).split("  ").next().unwrap(),
+            "…long_file_name_here.txt",
+            "ASCII names shorten as before"
+        );
     }
 
     #[test]

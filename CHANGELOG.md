@@ -166,6 +166,7 @@
 - With Notes open, the terminal hides whole rows at its top instead of
   cutting its top row in half. Without Notes, the last row stays on the
   bottom edge as before.
+- A long non-ASCII file name no longer crashes the upload progress label.
 
 ## v0.3.1
 
