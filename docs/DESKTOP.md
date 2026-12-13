@@ -164,11 +164,11 @@ default 14), the screen effect (`effect`, `none`, `wave`, `matrix`, or
 active green (`idle`, default 30 seconds, 0 off; see
 `etc/workspace.conf.example`). Quiet rows then spread from green toward dark
 blue between the newest and oldest quiet tab, on a log scale. Only output
-printed while connected moves a row: adding a session, a reconnect, or a
-resync leaves the quiet colors where they were, and output printed during an
-outage arrives in the reconnect snapshot without counting as new. The
-redraw, font, effect, and idle settings are also on the
-**Settings** panel. The last-used session is the target used to resume
+printed while connected moves a row: adding a session, a reconnect, a
+resync, and the redraw after Starcom resizes the client or changes a layout
+leave the quiet colors where they were, and output printed during an outage
+or while reattaching arrives in the snapshot without counting as new. The
+redraw, font, effect, and idle settings are also on the **Settings** panel. The last-used session is the target used to resume
 that tab on startup.
 Nothing that would let a reader of that file connect is written: no keys, no
 passphrases, no host-key material, and no terminal contents. An identity entry

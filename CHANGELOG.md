@@ -160,6 +160,9 @@
 - A click copies an `http(s)` URL that stops on `/` beside a sidebar, such as
   a cost panel printed to the right of a transcript, joining the path on the
   next row. A path, or a row laid out as a table, keeps to itself.
+- A reattach no longer turns a quiet session green when its snapshot saw
+  output while attaching, and neither does the redraw a program prints after
+  Starcom resizes the client or a pane, splits, zooms, or swaps panes.
 
 ## v0.3.1
 

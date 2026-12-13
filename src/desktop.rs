@@ -1979,7 +1979,7 @@ fn watch(
                             }
                             if let Some(ref mut view) = state.view {
                                 for event in notifications {
-                                    view.apply(event);
+                                    view.apply_redraw(event);
                                 }
                                 view.invalidate();
                             }
@@ -2079,8 +2079,13 @@ fn watch(
                     if !state.accepts(epoch) {
                         return Ok(Outcome::Cancelled);
                     }
+                    let view = state.view.as_mut().expect("view published");
                     for event in outcome.notifications {
-                        state.view.as_mut().expect("view published").apply(event);
+                        if resizing && outcome.applied {
+                            view.apply_redraw(event);
+                        } else {
+                            view.apply(event);
+                        }
                     }
                     if resizing && outcome.applied {
                         state
