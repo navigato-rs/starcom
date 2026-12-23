@@ -139,6 +139,9 @@
 - A session name that ends in `;` keeps it. On the tmux command line that
   Create and migration use, `build;` became `build`, and with a start
   directory after it the command failed.
+- A tmux server that outlived its last session (`exit-empty off`) lists as
+  empty instead of failing with "no current target". Create works on it,
+  and a tab on that server offers Recreate instead of only the error.
 
 ## v0.3.1
 
