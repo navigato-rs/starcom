@@ -1195,3 +1195,90 @@ fn a_missing_session_lists_what_the_host_does_have() {
     );
     client.disconnect();
 }
+
+/// A tmux server can outlive its last session, as with `exit-empty off`.
+/// Attaching then finds the session missing, the listing that follows reads
+/// as empty rather than failing (Recreate is offered only when it succeeds),
+/// and creating starts the managed session on that server.
+#[cfg(feature = "gui")]
+#[test]
+#[ignore = "requires the isolated SSH/tmux fixture"]
+fn a_server_left_without_sessions_lists_empty_and_creates() {
+    use starcom::{core, desktop, session, sessions};
+    use std::sync;
+
+    /// The fixture's cleanup only stops its own server, and this one would
+    /// not exit by itself.
+    struct Server(path::PathBuf);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("timeout")
+                .args(["5s", "tmux", "-S"])
+                .arg(&self.0)
+                .arg("kill-server")
+                .status();
+        }
+    }
+
+    let config = root().join("empty-server.conf");
+    fs::write(&config, "set -g exit-empty off\n").unwrap();
+    let server = Server(root().join("empty-server.sock"));
+    let started = std::process::Command::new("timeout")
+        .args(["5s", "tmux", "-S"])
+        .arg(&server.0)
+        .arg("-f")
+        .arg(&config)
+        .arg("start-server")
+        .status()
+        .unwrap();
+    assert!(started.success());
+
+    let connection = desktop::Connection {
+        options: options(),
+        session: core::SessionName::new("starcom").unwrap(),
+        window: core::SessionName::new("after-empty").unwrap(),
+        socket: Some(server.0.to_str().unwrap().to_owned()),
+        history: 20,
+        access: session::Access::Interactive,
+        reconnect: true,
+    };
+    let client = desktop::Client::new(sync::Arc::new(|| {})).unwrap();
+    client.connect(connection.clone()).unwrap();
+    wait_until(30, "the attach did not fail", || {
+        matches!(
+            client.phase(),
+            desktop::Phase::Failed | desktop::Phase::Disconnected
+        )
+    });
+    assert_eq!(
+        client.failure(),
+        Some(starcom::reconnect::Failure::MissingSession)
+    );
+    wait_until(30, "the host was not asked what it does have", || {
+        matches!(
+            client.discovery(),
+            Some(desktop::Discovery::Sessions(_) | desktop::Discovery::Failed(_))
+        )
+    });
+    assert_eq!(
+        client.discovery(),
+        Some(desktop::Discovery::Sessions(sessions::Listing::default()))
+    );
+
+    client
+        .create_session(connection, core::Size::new(90, 25).unwrap())
+        .unwrap();
+    wait_until(30, "creating did not finish", || {
+        !matches!(client.discovery(), Some(desktop::Discovery::Running))
+    });
+    assert_eq!(
+        client.discovery(),
+        Some(desktop::Discovery::Created("after-empty".to_owned()))
+    );
+    let listed = sessions::discover(&options(), server.0.to_str())
+        .unwrap()
+        .managed;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].name, "after-empty");
+    client.disconnect();
+}
