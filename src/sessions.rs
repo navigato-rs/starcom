@@ -477,6 +477,7 @@ fn finish(
 ) -> anyhow::Result<String> {
     let detail = || -> String {
         String::from_utf8_lossy(stderr)
+            .trim_end()
             .chars()
             .take(512)
             .collect::<String>()
@@ -707,6 +708,14 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("no server running"));
+        // tmux ends its message with a newline; escaped, it showed as `\n`.
+        let error = finish(
+            Some(&ssh::ChannelExit::Status(1)),
+            Vec::new(),
+            b"no current target\n",
+        )
+        .unwrap_err();
+        assert_eq!(format!("{error:#}"), "tmux reported: no current target");
     }
 
     #[test]
