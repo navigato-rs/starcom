@@ -104,7 +104,12 @@ pub fn discover_while(
         Ok(output) => output,
         Err(error) => {
             let detail = format!("{error:#}").to_ascii_lowercase();
-            if detail.contains("no server running") || detail.contains("error connecting to") {
+            // A server that outlived its last session (`exit-empty off`) has
+            // no session for `list-windows` to default to, and says so.
+            if detail.contains("no server running")
+                || detail.contains("error connecting to")
+                || detail.contains("no current target")
+            {
                 return Ok(Listing::default());
             }
             return Err(error);
@@ -472,6 +477,7 @@ fn finish(
 ) -> anyhow::Result<String> {
     let detail = || -> String {
         String::from_utf8_lossy(stderr)
+            .trim_end()
             .chars()
             .take(512)
             .collect::<String>()
@@ -702,6 +708,14 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("no server running"));
+        // tmux ends its message with a newline; escaped, it showed as `\n`.
+        let error = finish(
+            Some(&ssh::ChannelExit::Status(1)),
+            Vec::new(),
+            b"no current target\n",
+        )
+        .unwrap_err();
+        assert_eq!(format!("{error:#}"), "tmux reported: no current target");
     }
 
     #[test]
